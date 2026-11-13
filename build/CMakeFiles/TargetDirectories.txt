@@ -1,3 +1,0 @@
-C:/Users/nisan/Downloads/occult/occult/build/CMakeFiles/occultc.dir
-C:/Users/nisan/Downloads/occult/occult/build/CMakeFiles/ALL_BUILD.dir
-C:/Users/nisan/Downloads/occult/occult/build/CMakeFiles/ZERO_CHECK.dir
