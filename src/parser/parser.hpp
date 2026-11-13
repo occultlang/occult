@@ -12,6 +12,7 @@ namespace occult {
         std::vector<std::string> type_params;
         std::vector<token_t> tokens;
         std::string name;
+        std::string file; // where the template was written, so its instances point back there
     };
 
     class parser {
@@ -50,6 +51,9 @@ namespace occult {
         token_t previous();
 
         void consume(std::uintptr_t amt = 1);
+        void mark(const token_t& t) const; // the position new CST nodes get
+        mutable const std::string* interned_path = nullptr;
+        void stamp_type(cst* node, const token_t& t) const; // put a struct-typed node at its type name
 
         static bool match(const token_t& t, token_type tt);
 
@@ -154,6 +158,19 @@ namespace occult {
         bool try_parse_forward_generic_struct_type(std::unique_ptr<cst>& out_node);
 
         void synchronize(const parsing_error& e);
+        void report(const parsing_error& e);
+        std::unique_ptr<cst> salvage_declaration(std::uintptr_t start);
+        void skip_statement(std::uintptr_t start);
+        bool at_top_level_item(); // `fn name`, `generic<`, `extern`, `include`: can't appear inside a block
+        int line_indent(std::uintptr_t at) const;
+        std::uintptr_t brace_suspect = 0; // `{` whose `}` sits at the wrong indentation: the likely unclosed one
+        bool unclosed_reported = false;
+        int brace_balance = 0; // `{` minus `}` in the stream; nonzero means some block lost (or gained) one
+        void never_closed(std::uintptr_t open_at);
+        static int count_braces(const std::vector<token_t>& tokens);
+        bool own_line_close(std::uintptr_t open_at) const;
+        bool lost_close(std::uintptr_t open_at);
+        bool extra_close(std::uintptr_t open_at);
 
         void import_generic_templates(const std::unordered_map<std::string, generic_template>& struct_templates, const std::unordered_map<std::string, generic_template>& func_templates, const std::unordered_set<std::string>& instantiated,
                                       const std::unordered_map<std::string, cst*>& types, const std::unordered_map<std::string, std::unordered_map<std::string, std::int64_t>>& enums = {});

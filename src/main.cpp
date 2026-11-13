@@ -9,6 +9,7 @@
 #include <functional>
 #include <iostream>
 #include <optional>
+#include <set>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -259,6 +260,11 @@ void display_help() {
                  "                            of a coff object. For a toolchain that\n"
                  "                            names its own libraries, such as\n"
                  "                            mingw-w64, whose ld warns about them\n"
+              << "        --check             Parse and lint only; run nothing (for editors)\n"
+              << "        --stdin             Read the source from stdin; <source.occ> still\n"
+              << "                            names it and anchors include/import paths\n"
+              << "        --index             With --check: print every declaration and every\n"
+              << "                            resolved use, one JSON object per line (for editors)\n"
               << "  -h,   --help              Show this message\n";
 }
 
@@ -279,6 +285,9 @@ int main(int argc, char* argv[]) {
 #endif
     bool abi_was_given = false;
     bool defaultlibs = true;
+    bool check_only = false;
+    bool from_stdin = false;
+    bool emit_index = false;
 
     std::string filenameout;
     std::vector<std::string> prog_args;
@@ -338,6 +347,15 @@ int main(int argc, char* argv[]) {
         else if (arg == "--no-drectve") {
             defaultlibs = false;
         }
+        else if (arg == "--check") {
+            check_only = true;
+        }
+        else if (arg == "--stdin") {
+            from_stdin = true;
+        }
+        else if (arg == "--index") {
+            emit_index = true;
+        }
         else if (arg == "-h" || arg == "--help") {
             display_help();
             return 0;
@@ -349,7 +367,7 @@ int main(int argc, char* argv[]) {
 
     std::ifstream file(input_file);
     std::stringstream buffer;
-    buffer << file.rdbuf();
+    buffer << (from_stdin ? std::cin.rdbuf() : file.rdbuf());
     source_original = buffer.str();
 
     if (input_file.empty()) {
@@ -389,9 +407,13 @@ int main(int argc, char* argv[]) {
     auto cst = parser.parse();
     end = std::chrono::high_resolution_clock::now();
     duration = end - start;
-    if (parser.get_state() == occult::parser::state::failed) {
+    const bool parse_failed = parser.get_state() == occult::parser::state::failed;
+    if (parse_failed) {
         std::cerr << RED << "[OCCULTC] Parsing failed with " << parser.get_error_count() << " error(s)" << RESET << std::endl;
-        return 1;
+        if (!check_only) {
+            return 1;
+        }
+        // an editor wants every error at once: keep going and lint whatever did parse
     }
     if (showtime) {
         std::cout << GREEN << "[OCCULTC] Completed parsing \033[0m" << duration.count() << "ms\n";
@@ -436,13 +458,52 @@ int main(int argc, char* argv[]) {
 
     occult::linter linter(cst.get(), debug);
     const bool lint_ok = linter.analyze();
+    if (emit_index) {
+        // {"decl":[file,line,col],"name":..,"kind":..,"type":..} or {"use":[file,line,col],"name":..,"decl":[file,line,col]}
+        const auto json = [](const std::string& v) {
+            std::string out = "\"";
+            for (const char ch : v) {
+                if (ch == '"' || ch == '\\') {
+                    out += '\\';
+                }
+                out += ch;
+            }
+            return out + "\"";
+        };
+        const auto where = [&](const occult::cst* n) {
+            return "[" + json(n->file ? *n->file : input_file) + "," + std::to_string(n->line) + "," + std::to_string(n->column) + "]";
+        };
+        std::set<std::string> seen; // generic instantiations repeat their template's names
+        for (const auto& e : linter.get_index()) {
+            if (e.node->line == 0 || e.decl->line == 0) {
+                continue;
+            }
+            const std::string line = e.node == e.decl
+                ? "{\"decl\":" + where(e.node) + ",\"name\":" + json(e.node->content) + ",\"kind\":" + json(e.kind) + ",\"type\":" + json(e.type) + "}"
+                : "{\"use\":" + where(e.node) + ",\"name\":" + json(e.node->content) + ",\"decl\":" + where(e.decl) + "}";
+            if (seen.insert(line).second) {
+                std::cout << line << "\n";
+            }
+        }
+    }
     for (const auto& err : linter.get_errors()) {
         const char* prefix = (err.level == occult::lint_error::severity::error) ? RED "[LINT ERROR] " RESET : YELLOW "[LINT WARN]  " RESET;
-        std::cerr << prefix << err.message << "\n";
+        std::cerr << prefix;
+        if (err.line != 0) {
+            std::cerr << (err.file ? *err.file : input_file) << ':' << err.line << ':' << err.column << ": ";
+        }
+        std::cerr << err.message;
+        if (!err.function.empty()) {
+            std::cerr << "  (in function '" << err.function << "')";
+        }
+        std::cerr << "\n";
     }
     if (!lint_ok) {
         std::cerr << RED << "[OCCULTC] Linting failed \u2014 " << linter.get_errors().size() << " error(s)" << RESET << "\n";
         return 1;
+    }
+    if (check_only) {
+        return parse_failed ? 1 : 0;
     }
 
     start = std::chrono::high_resolution_clock::now();

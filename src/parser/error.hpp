@@ -19,6 +19,9 @@ namespace occult {
             std::runtime_error("[PARSE ERROR] "), expected(std::move(expected)), tk(std::move(tk)), curr_pos(curr_pos), func_name(func_name) {}
 
         void set_context(std::string file) const { source_file = std::move(file); }
+        std::string custom; // replaces "unexpected X, expected Y"
+
+        parsing_error& with_message(std::string m) { custom = std::move(m); return *this; }
 
         const char* what() const noexcept override;
 

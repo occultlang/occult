@@ -25,6 +25,11 @@ namespace occult {
         message += std::to_string(tk.column);
         message += ": ";
 
+        if (!custom.empty()) {
+            message += custom;
+            return message.c_str();
+        }
+
         message += "unexpected '";
         if (tk.tt == end_of_file_tt) {
             message += "end of file";

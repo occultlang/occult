@@ -1,5 +1,8 @@
 #pragma once
+#include <cstdint>
 #include <memory>
+#include <string>
+#include <unordered_set>
 #include <vector>
 #include "../lexer/lexer.hpp"
 #include "../util/color_defs.hpp"
@@ -115,6 +118,12 @@ namespace occult {
         global_is_exported
     };
 
+    struct cst_position {
+        const std::string* file = nullptr;
+        std::uint32_t line = 0;
+        std::uint32_t column = 0;
+    };
+
     class cst {
         std::vector<std::unique_ptr<cst>> children;
 
@@ -135,14 +144,31 @@ namespace occult {
         std::string handler;   // a call's: the label an error it raises goes to
         std::int64_t type_id = -1; // an error type's or a catch's: -1 means no type attached
 
+        // where this node came from: the token the parser was on when it made it (line 0 = unknown)
+        const std::string* file = nullptr;
+        std::uint32_t line = 0;
+        std::uint32_t column = 0;
+
+        static inline cst_position here; // set by the parser as it walks tokens; read by new_node
+
+        // pointers into this set stay valid, so nodes can share one copy of each file name
+        static const std::string* intern_file(const std::string& path) {
+            static std::unordered_set<std::string> files;
+            return &*files.insert(path).first;
+        }
+
         template <typename BaseCst = cst>
         static std::unique_ptr<BaseCst> new_node() {
-            return std::make_unique<BaseCst>();
+            auto node = std::make_unique<BaseCst>();
+            node->file = here.file;
+            node->line = here.line;
+            node->column = here.column;
+            return node;
         }
 
         template <typename BaseCst = cst>
         static std::unique_ptr<BaseCst> new_node(std::string content) {
-            auto node = std::make_unique<BaseCst>();
+            auto node = new_node<BaseCst>();
             node->content = content;
 
             return node;
@@ -227,6 +253,9 @@ namespace occult {
             copy->library = library;                                                                                                                                                                                                           \
             copy->handler = handler;                                                                                                                                                                                                           \
             copy->type_id = type_id;                                                                                                                                                                                                           \
+            copy->file = file;                                                                                                                                                                                                                 \
+            copy->line = line;                                                                                                                                                                                                                 \
+            copy->column = column;                                                                                                                                                                                                             \
             for (const auto& child : get_children_const()) {                                                                                                                                                                                   \
                 copy->add_child(child->clone());                                                                                                                                                                                               \
             }                                                                                                                                                                                                                                  \

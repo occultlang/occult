@@ -37,7 +37,29 @@ namespace occult {
         }
     }
 
-    void parser::consume(const std::uintptr_t amt) { pos += amt; }
+    void parser::consume(const std::uintptr_t amt) {
+        if (pos < stream.size()) {
+            mark(stream[pos]);
+        }
+        pos += amt;
+    }
+
+    void parser::mark(const token_t& t) const {
+        if (t.line == 0) {
+            return; // synthetic tokens say nothing useful
+        }
+        if (!interned_path) {
+            interned_path = cst::intern_file(source_file_path);
+        }
+        cst::here = {interned_path, static_cast<std::uint32_t>(t.line), static_cast<std::uint32_t>(t.column)};
+    }
+
+    void parser::stamp_type(cst* node, const token_t& t) const {
+        mark(t);
+        node->file = t.line ? cst::here.file : nullptr; // a substituted generic argument has no position of its own
+        node->line = static_cast<std::uint32_t>(t.line);
+        node->column = static_cast<std::uint32_t>(t.column);
+    }
 
     bool parser::match(const token_t& t, const token_type tt) {
         if (t.tt == tt) {
@@ -222,6 +244,7 @@ namespace occult {
                 if (i_ref >= expr_ref.size() || expr_ref[i_ref].tt != identifier_tt) {
                     throw parsing_error("identifier after period", i_ref < expr_ref.size() ? expr_ref[i_ref] : expr_ref.back(), pos, std::source_location::current().function_name());
                 }
+                mark(expr_ref[i_ref]); // the field name gets its own position, not its base's
                 auto field = cst_map[identifier_tt](expr_ref[i_ref].lexeme);
                 if (current->get_type() == cst_type::memberaccess
                     && current->get_children().front()->get_type() == cst_type::identifier) {
@@ -385,6 +408,7 @@ namespace occult {
 
         for (std::size_t i = 0; i < expr.size(); i++) {
             const auto& t = expr.at(i);
+            mark(t);
 
             if (t.tt == identifier_tt && type_aliases.contains(t.lexeme)) {
                 std::size_t look = i + 1;
@@ -458,6 +482,7 @@ namespace occult {
                     member_access_node->num_pointers = count; // signal dereference
 
                     // add base identifier with deref info
+                    mark(expr.at(i));
                     auto base_id = cst::new_node<cst_identifier>();
                     base_id->content = expr.at(i).lexeme;
                     base_id->num_pointers = count;
@@ -471,6 +496,7 @@ namespace occult {
                         if (i >= expr.size() || expr.at(i).tt != identifier_tt) {
                             break;
                         }
+                        mark(expr.at(i));
                         member_access_node->add_child(cst_map[identifier_tt](expr.at(i).lexeme));
                         i++;
                     }
@@ -594,7 +620,9 @@ namespace occult {
                     auto start_node = cst_map[function_call_parser_tt]("start_call");
 
                     std::string rewritten_method_name = "." + expr.at(i + 2).lexeme;
+                    mark(expr.at(i + 2)); // the method name sits at its own token, not the receiver's
                     start_node->add_child(cst_map[identifier_tt](rewritten_method_name));
+                    mark(t);
 
                     auto self_arg = cst::new_node<cst_functionarg>();
                     self_arg->add_child(cst_map[identifier_tt](t.lexeme));
@@ -934,6 +962,7 @@ namespace occult {
             std::string type_name = peek(2).lexeme;
 
             if (pos + 3 < stream.size() && match(peek(3), less_than_operator_tt) && (generic_struct_templates.contains(qualified_name) || generic_struct_templates.contains(type_name))) {
+                const auto type_tok = peek(); // where the type name starts, for the index
                 std::string template_name = generic_struct_templates.contains(qualified_name) ? qualified_name : type_name;
                 consume(); // consume module name
                 consume(); // consume '::'
@@ -949,6 +978,7 @@ namespace occult {
                 }
 
                 auto node = cst::new_node<cst_struct>();
+                stamp_type(node.get(), type_tok);
                 node->content = struct_name;
 
                 if (match(peek(), reference_operator_tt)) {
@@ -971,11 +1001,13 @@ namespace occult {
             }
 
             if (custom_type_map.contains(qualified_name)) {
+                const auto type_tok = peek(); // where the type name starts, for the index
                 consume(); // consume module name
                 consume(); // consume '::'
                 consume(); // consume type name
 
                 auto node = cst::new_node<cst_struct>();
+                stamp_type(node.get(), type_tok);
                 node->content = qualified_name;
 
                 if (match(peek(), reference_operator_tt)) {
@@ -999,6 +1031,7 @@ namespace occult {
         }
 
         if (match(peek(), identifier_tt) && generic_struct_templates.contains(peek().lexeme) && pos + 1 < stream.size() && match(peek(1), less_than_operator_tt)) {
+            const auto type_tok = peek(); // where the type name starts, for the index
             std::string template_name = peek().lexeme;
             consume(); // consume template name
             consume(); // consume '<'
@@ -1012,6 +1045,7 @@ namespace occult {
             }
 
             auto node = cst::new_node<cst_struct>();
+            stamp_type(node.get(), type_tok);
             node->content = struct_name;
 
             if (match(peek(), reference_operator_tt)) {
@@ -1044,10 +1078,12 @@ namespace occult {
         }
 
         if (match(peek(), identifier_tt) && custom_type_map.contains(peek().lexeme)) {
+            const auto type_tok = peek(); // where the type name starts, for the index
             const auto type_name = peek().lexeme;
             consume();
 
             auto node = cst::new_node<cst_struct>();
+            stamp_type(node.get(), type_tok);
             node->content = type_name;
 
             if (match(peek(), reference_operator_tt)) {
@@ -1282,16 +1318,58 @@ namespace occult {
 
     std::unique_ptr<cst_block> parser::parse_block() {
         if (match(peek(), left_curly_bracket_tt)) {
+            const auto open_at = pos;
             consume();
 
             auto block_node = cst::new_node<cst_block>();
 
-            while (!match(peek(), right_curly_bracket_tt)) {
-                block_node->add_child(parse_keyword());
+            for (;;) {
+                if (match(peek(), right_curly_bracket_tt)) {
+                    if (lost_close(open_at)) {
+                        return block_node; // that `}` is an enclosing block's
+                    }
+                    if (extra_close(open_at)) {
+                        continue;
+                    }
+                    break;
+                }
+                if (match(peek(), end_of_file_tt) || at_top_level_item()) {
+                    // a `}` is missing and indentation didn't say where. close the block here
+                    // instead of swallowing the rest of the file: this function still gets
+                    // checked and the next one parses. every enclosing block unwinds the same
+                    // way, so report only once, at the `{` whose `}` was mis-indented if any
+                    if (!unclosed_reported) {
+                        unclosed_reported = true;
+                        never_closed(brace_suspect ? brace_suspect : open_at);
+                    }
+                    return block_node;
+                }
+                const auto start = pos;
+                try {
+                    block_node->add_child(parse_keyword());
+                }
+                catch (const std::exception& ex) {
+                    // one bad statement shouldn't cost the whole function, and with it every
+                    // later error in it: report it, skip to the statement's end, carry on
+                    parser_state = state::failed;
+                    ++error_count;
+                    if (const auto* pe = dynamic_cast<const parsing_error*>(&ex)) {
+                        report(*pe);
+                    }
+                    else {
+                        report(parsing_error(std::string("valid syntax (") + ex.what() + ")", stream[start], start, std::source_location::current().function_name()));
+                    }
+                    if (auto decl = salvage_declaration(start)) {
+                        block_node->add_child(std::move(decl));
+                    }
+                    skip_statement(start);
+                }
             }
 
-            if (!match(peek(), right_curly_bracket_tt)) {
-                throw parsing_error("}", peek(), pos, std::source_location::current().function_name());
+            // a `}` that doesn't line up with its block's first line probably belongs to
+            // an outer block, meaning this one was never closed
+            if (!brace_suspect && stream[pos].line != stream[open_at].line && static_cast<int>(stream[pos].column) != line_indent(open_at) && line_indent(pos) == static_cast<int>(stream[pos].column)) {
+                brace_suspect = open_at;
             }
 
             consume();
@@ -1383,10 +1461,12 @@ namespace occult {
     }
 
     std::unique_ptr<cst_struct> parser::parse_custom_type() {
+        const auto type_tok = peek(); // where the type name starts, for the index
         const auto type_name = peek().lexeme;
         consume(); // consume identifier
 
         auto node = cst::new_node<cst_struct>();
+        stamp_type(node.get(), type_tok);
         node->content = type_name;
 
         if (match(peek(), multiply_operator_tt)) {
@@ -1818,9 +1898,20 @@ namespace occult {
         }
 
         if (match(peek(), left_curly_bracket_tt)) {
+            const auto open_at = pos;
             consume();
 
-            while (!match(peek(), right_curly_bracket_tt)) {
+            for (;;) {
+                if (match(peek(), right_curly_bracket_tt)) {
+                    if (lost_close(open_at)) {
+                        return struct_node; // that `}` is an enclosing block's
+                    }
+                    break;
+                }
+                if (match(peek(), end_of_file_tt) || at_top_level_item() || match(peek(), struct_keyword_tt) || match(peek(), module_keyword_tt) || match(peek(), enum_keyword_tt) || match(peek(), import_keyword_tt)) {
+                    never_closed(open_at); // keep the fields, and the next item parses normally
+                    return struct_node;
+                }
                 if (match(peek(), union_keyword_tt)) {
                     // union { fields }: every field shares the same offset.
                     consume();
@@ -2349,6 +2440,7 @@ namespace occult {
         if (!match(peek(), left_curly_bracket_tt)) {
             throw parsing_error("{ after module name", peek(), pos, std::source_location::current().function_name());
         }
+        const auto open_at = pos;
         consume(); // consume '{'
 
         module_prefix_stack.push_back(module_name);
@@ -2357,7 +2449,21 @@ namespace occult {
         auto container = cst::new_node<cst_root>();
 
         while (!match(peek(), right_curly_bracket_tt) && !match(peek(), end_of_file_tt)) {
-            auto node = parse_keyword(true);
+            std::unique_ptr<cst> node;
+            const auto start = pos;
+            try {
+                node = parse_keyword(true);
+            }
+            catch (const parsing_error& e) { // one broken item shouldn't take the module with it
+                parser_state = state::failed;
+                ++error_count;
+                report(e);
+                skip_statement(start);
+                if (pos == start) {
+                    consume();
+                }
+                continue;
+            }
 
             if (node->get_type() == cst_type::root) {
                 for (auto& child : node->get_children()) {
@@ -2428,10 +2534,12 @@ namespace occult {
             }
         }
 
-        if (!match(peek(), right_curly_bracket_tt)) {
-            throw parsing_error("} to close module", peek(), pos, std::source_location::current().function_name());
+        if (match(peek(), right_curly_bracket_tt)) {
+            consume(); // consume '}' of module
         }
-        consume(); // consume '}' of module
+        else {
+            never_closed(open_at); // at end of file: keep what the module declared
+        }
 
         std::unordered_set<std::string> module_func_names;
         for (const auto& child : container->get_children()) {
@@ -2860,6 +2968,11 @@ namespace occult {
             throw parsing_error("expression (recursion depth exceeded)", peek(), pos, std::source_location::current().function_name());
         }
 
+        if (nested_function) { // a new top-level item: forget the previous one's brace trouble
+            brace_suspect = 0;
+            unclosed_reported = false;
+        }
+
         if (match(peek(), asm_keyword_tt) || match(peek(), shellcode_denoter_tt)) {
             return parse_asm_statement();
         }
@@ -2911,7 +3024,7 @@ namespace occult {
 
                     auto struct_name = struct_node->get_children().front()->content;
 
-                    generic_struct_templates[struct_name] = {type_params, std::vector<token_t>(stream.begin() + template_start, stream.begin() + template_end), struct_name};
+                    generic_struct_templates[struct_name] = {type_params, std::vector<token_t>(stream.begin() + template_start, stream.begin() + template_end), struct_name, source_file_path};
 
                     custom_type_map.erase(struct_name);
                     cst_generic_type_cache.clear();
@@ -2924,7 +3037,7 @@ namespace occult {
 
                     auto func_name = func_node->get_children().front()->content;
 
-                    generic_func_templates[func_name] = {type_params, std::vector<token_t>(stream.begin() + template_start, stream.begin() + template_end), func_name};
+                    generic_func_templates[func_name] = {type_params, std::vector<token_t>(stream.begin() + template_start, stream.begin() + template_end), func_name, source_file_path};
 
                     cst_generic_type_cache.clear();
 
@@ -3065,6 +3178,7 @@ namespace occult {
             std::string bare_name = peek(2).lexeme;
 
             if (pos + 3 < stream.size() && peek(3).tt == less_than_operator_tt && (generic_struct_templates.contains(qualified) || generic_struct_templates.contains(bare_name))) {
+                const auto type_tok = peek(); // where the type name starts, for the index
                 std::string template_name = generic_struct_templates.contains(qualified) ? qualified : bare_name;
                 consume(); // consume module name
                 consume(); // consume '::'
@@ -3080,6 +3194,7 @@ namespace occult {
                 }
 
                 auto node = cst::new_node<cst_struct>();
+                stamp_type(node.get(), type_tok);
                 node->content = struct_name;
 
                 if (match(peek(), multiply_operator_tt)) {
@@ -3117,11 +3232,13 @@ namespace occult {
             }
 
             if (custom_type_map.contains(qualified)) {
+                const auto type_tok = peek(); // where the type name starts, for the index
                 consume(); // consume module name
                 consume(); // consume '::'
                 consume(); // consume type name
 
                 auto node = cst::new_node<cst_struct>();
+                stamp_type(node.get(), type_tok);
                 node->content = qualified;
 
                 if (match(peek(), reference_operator_tt)) {
@@ -3164,6 +3281,7 @@ namespace occult {
             }
         }
         if (match(peek(), identifier_tt) && generic_struct_templates.contains(peek().lexeme) && peek(1).tt == less_than_operator_tt) {
+            const auto type_tok = peek(); // where the type name starts, for the index
             auto template_name = peek().lexeme;
             consume(); // consume template name
             consume(); // consume '<'
@@ -3177,6 +3295,7 @@ namespace occult {
             }
 
             auto node = cst::new_node<cst_struct>();
+            stamp_type(node.get(), type_tok);
             node->content = struct_name;
 
             if (match(peek(), multiply_operator_tt)) {
@@ -4240,7 +4359,109 @@ namespace occult {
         return true;
     }
 
-    void parser::synchronize(const parsing_error& e) {
+    // `i64 x = <broken>;` still declares x: keep that much, so later uses of x
+    // aren't reported as undeclared on top of the real error
+    std::unique_ptr<cst> parser::salvage_declaration(std::uintptr_t start) {
+        pos = start;
+        try {
+            auto decl = parse_datatype();
+            if (decl && !decl->get_children().empty() && decl->get_children().front()->get_type() == cst_type::identifier && match(peek(), assignment_tt)) {
+                return decl;
+            }
+        }
+        catch (const std::exception&) {
+        }
+        return nullptr;
+    }
+
+    // skip a statement that failed to parse: through its `;`, or through the `{...}`
+    // it opened (plus any else/elseif chain), stopping before a `}` that closes the
+    // enclosing block
+    void parser::skip_statement(std::uintptr_t start) {
+        pos = start;
+        int depth = 0;
+        while (!match(peek(), end_of_file_tt) && !(pos > start && at_top_level_item())) {
+            if (match(peek(), left_curly_bracket_tt)) {
+                ++depth;
+            }
+            else if (match(peek(), right_curly_bracket_tt)) {
+                if (depth == 0) {
+                    return;
+                }
+                if (--depth == 0) {
+                    consume();
+                    if (!match(peek(), else_keyword_tt) && !match(peek(), elseif_keyword_tt)) {
+                        return;
+                    }
+                    continue;
+                }
+            }
+            else if (match(peek(), semicolon_tt) && depth == 0) {
+                consume();
+                return;
+            }
+            consume();
+        }
+    }
+
+    void parser::never_closed(std::uintptr_t open_at) {
+        parser_state = state::failed;
+        ++error_count;
+        report(parsing_error("}", stream[open_at], open_at, std::source_location::current().function_name()).with_message("'{' is never closed"));
+    }
+
+    int parser::count_braces(const std::vector<token_t>& tokens) {
+        int n = 0;
+        for (const auto& t : tokens) {
+            n += t.tt == left_curly_bracket_tt ? 1 : t.tt == right_curly_bracket_tt ? -1 : 0;
+        }
+        return n;
+    }
+
+    // the `}` at pos is alone on its line (so its column means something) and the file's braces
+    // don't balance: only then does indentation decide which block a `}` closes. valid code
+    // always balances, so it's never second-guessed
+    bool parser::own_line_close(std::uintptr_t open_at) const {
+        return stream[pos].line != stream[open_at].line && line_indent(pos) == static_cast<int>(stream[pos].column);
+    }
+
+    // a `}` left of the line that opened this block closes an enclosing block: this one lost its `}`
+    bool parser::lost_close(std::uintptr_t open_at) {
+        if (brace_balance <= 0 || !own_line_close(open_at) || static_cast<int>(stream[pos].column) >= line_indent(open_at)) {
+            return false;
+        }
+        --brace_balance;
+        never_closed(open_at);
+        return true;
+    }
+
+    // a `}` indented like the block's statements, in a file with a `}` too many, is the extra one
+    bool parser::extra_close(std::uintptr_t open_at) {
+        if (brace_balance >= 0 || !own_line_close(open_at) || static_cast<int>(stream[pos].column) <= line_indent(open_at)) {
+            return false;
+        }
+        ++brace_balance;
+        parser_state = state::failed;
+        ++error_count;
+        report(parsing_error("}", stream[pos], pos, std::source_location::current().function_name()).with_message("unmatched '}'"));
+        consume();
+        return true;
+    }
+
+    bool parser::at_top_level_item() {
+        return (match(peek(), function_keyword_tt) && match(peek(1), identifier_tt)) || match(peek(), generic_keyword_tt) || match(peek(), extern_keyword_tt) || match(peek(), include_keyword_tt);
+    }
+
+    // column of the first token on the line of stream[at]
+    int parser::line_indent(std::uintptr_t at) const {
+        while (at > 0 && stream[at - 1].line == stream[at].line) {
+            --at;
+        }
+        return static_cast<int>(stream[at].column);
+    }
+
+    void parser::report(const parsing_error& e) {
+        e.set_context(source_file_path);
         const auto& tk = e.get_token();
 
         std::cerr << RED << "[PARSE ERROR] " << RESET << e.what() << '\n';
@@ -4256,6 +4477,10 @@ namespace occult {
             const std::size_t tildes = (tk.lexeme.size() > 1 ? tk.lexeme.size() - 1 : 0);
             std::cerr << YELLOW << std::string(spaces, ' ') << '^' << std::string(tildes, '~') << RESET << '\n';
         }
+    }
+
+    void parser::synchronize(const parsing_error& e) {
+        report(e);
 
         while (!match(peek(), end_of_file_tt)) {
             if (match(peek(), semicolon_tt)) {
@@ -4440,7 +4665,7 @@ namespace occult {
         for (auto tok : tmpl.tokens) {
             if (tok.tt == identifier_tt && type_map.contains(tok.lexeme)) {
                 const auto& mapped = type_map[tok.lexeme];
-                substituted.insert(substituted.end(), mapped.begin(), mapped.end());
+                for (auto m : mapped) { m.line = 0; m.column = 0; substituted.push_back(m); } // the type args' own positions are in another place; mark them synthetic
             }
             else if (tok.tt == identifier_tt && (tok.lexeme == template_name || tok.lexeme == base_template_name)) {
                 tok.lexeme = mangled_name;
@@ -4454,6 +4679,14 @@ namespace occult {
 
         auto saved_stream = std::move(stream);
         auto saved_pos = pos;
+        const auto saved_path = interned_path;
+        const auto saved_suspect = brace_suspect; // indexes into the stream being swapped out
+        const bool saved_unclosed = unclosed_reported;
+        brace_suspect = 0;
+        unclosed_reported = false;
+        const int saved_balance = brace_balance;
+        brace_balance = count_braces(substituted);
+        interned_path = cst::intern_file(tmpl.file.empty() ? source_file_path : tmpl.file);
         auto saved_cache = std::move(cst_generic_type_cache);
 
         stream = std::move(substituted);
@@ -4464,6 +4697,10 @@ namespace occult {
 
         stream = std::move(saved_stream);
         pos = saved_pos;
+        interned_path = saved_path;
+        brace_suspect = saved_suspect;
+        unclosed_reported = saved_unclosed;
+        brace_balance = saved_balance;
         cst_generic_type_cache = std::move(saved_cache);
 
         root->add_child(std::move(struct_node));
@@ -4511,7 +4748,7 @@ namespace occult {
 
                 if (tok.tt == identifier_tt && type_map.contains(tok.lexeme)) {
                     const auto& mapped = type_map[tok.lexeme];
-                    substituted.insert(substituted.end(), mapped.begin(), mapped.end());
+                    for (auto m : mapped) { m.line = 0; m.column = 0; substituted.push_back(m); } // the type args' own positions are in another place; mark them synthetic
                     continue;
                 }
 
@@ -4543,6 +4780,14 @@ namespace occult {
 
             auto saved_stream = std::move(stream);
             auto saved_pos = pos;
+            const auto saved_path = interned_path;
+        const auto saved_suspect = brace_suspect; // indexes into the stream being swapped out
+        const bool saved_unclosed = unclosed_reported;
+        brace_suspect = 0;
+        unclosed_reported = false;
+        const int saved_balance = brace_balance;
+        brace_balance = count_braces(substituted);
+            interned_path = cst::intern_file(tmpl.file.empty() ? source_file_path : tmpl.file);
             auto saved_cache = std::move(cst_generic_type_cache);
 
             stream = std::move(substituted);
@@ -4553,6 +4798,10 @@ namespace occult {
 
             stream = std::move(saved_stream);
             pos = saved_pos;
+            interned_path = saved_path;
+        brace_suspect = saved_suspect;
+        unclosed_reported = saved_unclosed;
+        brace_balance = saved_balance;
             cst_generic_type_cache = std::move(saved_cache);
 
             root->add_child(std::move(func_node));
@@ -4584,7 +4833,7 @@ namespace occult {
         for (const auto& tok : tmpl.tokens) {
             if (tok.tt == identifier_tt && type_map.contains(tok.lexeme)) {
                 const auto& mapped = type_map[tok.lexeme];
-                substituted.insert(substituted.end(), mapped.begin(), mapped.end());
+                for (auto m : mapped) { m.line = 0; m.column = 0; substituted.push_back(m); } // the type args' own positions are in another place; mark them synthetic
             }
             else if (!name_mangled && tok.tt == identifier_tt && tok.lexeme == template_name) {
                 auto mangled_tok = tok;
@@ -4600,6 +4849,14 @@ namespace occult {
 
         auto saved_stream = std::move(stream);
         auto saved_pos = pos;
+        const auto saved_path = interned_path;
+        const auto saved_suspect = brace_suspect; // indexes into the stream being swapped out
+        const bool saved_unclosed = unclosed_reported;
+        brace_suspect = 0;
+        unclosed_reported = false;
+        const int saved_balance = brace_balance;
+        brace_balance = count_braces(substituted);
+        interned_path = cst::intern_file(tmpl.file.empty() ? source_file_path : tmpl.file);
         auto saved_cache = std::move(cst_generic_type_cache);
 
         stream = std::move(substituted);
@@ -4610,6 +4867,10 @@ namespace occult {
 
         stream = std::move(saved_stream);
         pos = saved_pos;
+        interned_path = saved_path;
+        brace_suspect = saved_suspect;
+        unclosed_reported = saved_unclosed;
+        brace_balance = saved_balance;
         cst_generic_type_cache = std::move(saved_cache);
 
         root->add_child(std::move(func_node));
@@ -4875,6 +5136,7 @@ namespace occult {
     }
 
     std::unique_ptr<cst_root> parser::parse() {
+        brace_balance = count_braces(stream);
         while (!match(peek(), end_of_file_tt)) {
             try {
                 if (auto node = parse_keyword(true); node->get_type() == cst_type::root) {

@@ -19,7 +19,19 @@ namespace occult {
     struct lint_error {
         enum class severity : std::uint8_t { warning, error } level;
         std::string message;
+        std::string function; // enclosing function, empty at top level
+        const std::string* file = nullptr; // position, from the CST node it was found in (line 0 = unknown)
+        std::uint32_t line = 0;
+        std::uint32_t column = 0;
         lint_error(std::string msg, severity s = severity::error) : level(s), message(std::move(msg)) {}
+    };
+
+    // a name the linter resolved, for editors: a declaration (decl == node) or a use pointing at one
+    struct index_entry {
+        const cst* node;
+        const cst* decl;
+        std::string kind; // declarations: local, param, global, function, struct, field
+        std::string type;
     };
 
     class linter {
@@ -38,10 +50,22 @@ namespace occult {
         std::unordered_set<std::string> known_enum_types;
         std::unordered_set<std::string> const_variables;
 
+        std::vector<index_entry> index;
+        std::vector<std::unordered_map<std::string, const cst*>> decl_stack; // parallels scope_stack
+        std::unordered_map<std::string, const cst*> function_decls;          // name -> its identifier node
+        std::unordered_map<std::string, cst*> struct_decls;                  // name -> struct definition node
+
         void push_scope();
         void pop_scope();
 
-        bool declare_var(const std::string& name, const std::string& type);
+        bool declare_var(const std::string& name, const std::string& type, const cst* at = nullptr, const char* kind = "local");
+        void index_declarations();
+        void note_use(const cst* id);
+        void note_members(cst* access);
+        void note_method(cst* call);
+        const cst* find_field(const std::string& type, const std::string& name, std::string& field_type);
+        std::pair<cst*, std::string> method_of(cst* call);
+        std::string type_of(cst* n);
 
         // Returns true if name is visible in any active scope frame
         bool is_declared(const std::string& name) const;
@@ -51,6 +75,8 @@ namespace occult {
 
         void collect_functions();
         void lint_expr(cst* node);
+        void lint_expr_inner(cst* node);
+        void place_errors(std::size_t from, const cst* node);
         void lint_block(cst_block* block_node);
         void lint_function(cst_function* func_node);
 
@@ -63,7 +89,7 @@ namespace occult {
         static std::string keyword_to_type_name(const std::string& kw);
         static bool is_type_node(cst_type t);
 
-        void check_assignment_type(const std::string& decl_type, const std::string& rhs_type);
+        void check_assignment_type(const std::string& var, const std::string& decl_type, const std::string& rhs_type);
 
     public:
         explicit linter(cst_root* root, bool debug = false) : root(root), debug(debug) {}
@@ -71,6 +97,7 @@ namespace occult {
         bool analyze();
 
         const std::vector<lint_error>& get_errors() const { return errors; }
+        const std::vector<index_entry>& get_index() const { return index; }
     };
 
 } // namespace occult

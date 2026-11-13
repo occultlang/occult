@@ -117,6 +117,7 @@ namespace occult {
     }
 
     token_t lexer::handle_string() {
+        const auto start = column; // a token sits where it starts, not where it ends
         increment(0, 1, 1);
 
         const auto lexeme = handle_escape_sequences('\"');
@@ -125,10 +126,11 @@ namespace occult {
             increment(0, 1, 1);
         }
 
-        return token_t(line, column, lexeme, string_literal_tt);
+        return token_t(line, start, lexeme, string_literal_tt);
     }
 
     token_t lexer::handle_char() {
+        const auto start = column; // a token sits where it starts, not where it ends
         increment(0, 1, 1);
 
         const auto lexeme = handle_escape_sequences('\'');
@@ -137,10 +139,11 @@ namespace occult {
             increment(0, 1, 1);
         }
 
-        return token_t(line, column, lexeme, char_literal_tt);
+        return token_t(line, start, lexeme, char_literal_tt);
     }
 
     token_t lexer::handle_numeric() {
+        const auto start = column; // a token sits where it starts, not where it ends
         if (source[pos] == '0') {
             increment(0, 1, 1);
 
@@ -154,16 +157,16 @@ namespace occult {
                 }
 
                 if (hex_number.empty()) {
-                    return token_t(line, column, "0", number_literal_tt);
+                    return token_t(line, start, "0", number_literal_tt);
                 }
 
                 try {
                     hex_number = to_parsable_type<std::uintptr_t>(hex_number, HEX_BASE);
                 }
                 catch (const std::exception&) {
-                    return token_t(line, column, "0", number_literal_tt);
+                    return token_t(line, start, "0", number_literal_tt);
                 }
-                return token_t(line, column, hex_number, number_literal_tt);
+                return token_t(line, start, hex_number, number_literal_tt);
             }
 
             if (source[pos] == 'b' || source[pos] == 'B') {
@@ -176,16 +179,16 @@ namespace occult {
                 }
 
                 if (binary_number.empty()) {
-                    return token_t(line, column, "0", number_literal_tt);
+                    return token_t(line, start, "0", number_literal_tt);
                 }
 
                 try {
                     binary_number = to_parsable_type<std::uintptr_t>(binary_number, BINARY_BASE);
                 }
                 catch (const std::exception&) {
-                    return token_t(line, column, "0", number_literal_tt);
+                    return token_t(line, start, "0", number_literal_tt);
                 }
-                return token_t(line, column, binary_number, number_literal_tt);
+                return token_t(line, start, binary_number, number_literal_tt);
             }
 
             if (source[pos] == '.') {
@@ -199,7 +202,7 @@ namespace occult {
                     increment(0, 1, 1);
                 }
 
-                return token_t(line, column, std::to_string(octal_value), number_literal_tt);
+                return token_t(line, start, std::to_string(octal_value), number_literal_tt);
             }
         }
 
@@ -224,24 +227,25 @@ namespace occult {
                 normal_number = to_parsable_type<double>(normal_number);
             }
             catch (const std::exception&) {
-                return token_t(line, column, "0.0", float_literal_tt);
+                return token_t(line, start, "0.0", float_literal_tt);
             }
-            return token_t(line, column, normal_number, float_literal_tt);
+            return token_t(line, start, normal_number, float_literal_tt);
         }
 
         try {
             normal_number = to_parsable_type<std::uintptr_t>(normal_number, DECIMAL_BASE);
         }
         catch (const std::exception&) {
-            return token_t(line, column, "0", number_literal_tt);
+            return token_t(line, start, "0", number_literal_tt);
         }
-        return token_t(line, column, normal_number, number_literal_tt);
+        return token_t(line, start, normal_number, number_literal_tt);
     }
 
     token_t lexer::handle_delimiter() {
+        const auto start = column; // a token sits where it starts, not where it ends
         increment(0, 1, 1);
 
-        return token_t(line, column, std::string(1, source[pos - 1]), delimiter_map[source[pos - 1]]);
+        return token_t(line, start, std::string(1, source[pos - 1]), delimiter_map[source[pos - 1]]);
     }
 
     token_t lexer::handle_operator(const operator_type& op_type) {
@@ -250,23 +254,24 @@ namespace occult {
             return get_next_token();
         }
 
+        const auto start = column;
         if (op_type == operator_type::three) {
             if (pos + 2 < source.size()) {
                 increment(0, 3, 3);
                 auto lexeme = std::string() + source[pos - 3] + source[pos - 2] + source[pos - 1];
-                return token_t(line, column, lexeme, operator_map_triple[lexeme]);
+                return token_t(line, start, lexeme, operator_map_triple[lexeme]);
             }
         }
         else if (op_type == operator_type::two) {
             if (pos + 1 < source.size()) {
                 increment(0, 2, 2);
                 auto lexeme = std::string() + source[pos - 2] + source[pos - 1];
-                return token_t(line, column, lexeme, operator_map_double[lexeme]);
+                return token_t(line, start, lexeme, operator_map_double[lexeme]);
             }
         }
         else {
             increment(0, 1, 1);
-            return token_t(line, column, std::string(1, source[pos - 1]), operator_map_single[source[pos - 1]]);
+            return token_t(line, start, std::string(1, source[pos - 1]), operator_map_single[source[pos - 1]]);
         }
 
         return token_t(line, column, "unknown operator", unkown_tt);
@@ -363,8 +368,9 @@ namespace occult {
         if (pos < source.length() && delimiter_map.contains(source[pos])) {
             // check for variadic "..." before treating '.' as a delimiter
             if (source[pos] == '.' && pos + 2 < source.length() && source[pos + 1] == '.' && source[pos + 2] == '.') {
+                const auto start = column;
                 increment(0, 3, 3);
-                return token_t(line, column, "...", variadic_tt);
+                return token_t(line, start, "...", variadic_tt);
             }
             return handle_delimiter();
         }
@@ -378,13 +384,15 @@ namespace occult {
         }
 
         if (pos + 1 < source.length() && source[pos] == ':' && source[pos + 1] == ':') {
+            const auto start = column;
             increment(0, 2, 2);
-            return token_t(line, column, "::", scope_resolution_tt);
+            return token_t(line, start, "::", scope_resolution_tt);
         }
 
         if (pos < source.length() && source[pos] == ':') {
+            const auto start = column;
             increment(0, 1, 1);
-            return token_t(line, column, ":", colon_tt);
+            return token_t(line, start, ":", colon_tt);
         }
 
         if (pos < source.length() && operator_map_single.contains(source[pos])) {

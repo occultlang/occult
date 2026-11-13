@@ -1,20 +1,25 @@
 #include "linter.hpp"
 #include <algorithm>
+#include <functional>
 #include <iostream>
 #include "../util/color_defs.hpp"
 
 namespace occult {
     static std::vector<cst*> to_raw(const std::vector<std::unique_ptr<cst>>& v);
 
-    void linter::push_scope() { scope_stack.emplace_back(); }
+    void linter::push_scope() {
+        scope_stack.emplace_back();
+        decl_stack.emplace_back();
+    }
 
     void linter::pop_scope() {
         if (!scope_stack.empty()) {
             scope_stack.pop_back();
+            decl_stack.pop_back();
         }
     }
 
-    bool linter::declare_var(const std::string& name, const std::string& type) {
+    bool linter::declare_var(const std::string& name, const std::string& type, const cst* at, const char* kind) {
         if (scope_stack.empty())
             return false;
         auto& top = scope_stack.back();
@@ -23,10 +28,203 @@ namespace occult {
             return false;
         }
         top[name] = type;
+        decl_stack.back()[name] = at;
+        if (at) {
+            index.push_back({at, at, kind, type});
+        }
         if (debug) {
             std::cout << CYAN << "[LINTER] Declared '" << name << "' : " << type << RESET << "\n";
         }
         return true;
+    }
+
+    // functions, structs and their fields, recorded up front so uses anywhere can point at them
+    void linter::index_declarations() {
+        for (const auto& c : root->get_children()) {
+            if (c->get_children().empty() || c->get_children().front()->get_type() != cst_type::identifier) {
+                continue;
+            }
+            const cst* name = c->get_children().front().get();
+            if (c->get_type() == cst_type::function) {
+                function_decls.emplace(name->content, name);
+                index.push_back({name, name, "function", function_return_types.count(name->content) ? function_return_types[name->content] : ""});
+            }
+            else if (c->get_type() == cst_type::structure && name->content == c->content) { // a definition, not a variable of struct type
+                struct_decls.emplace(c->content, c.get());
+                index.push_back({name, name, "struct", c->content});
+                std::function<void(cst*)> fields = [&](cst* group) {
+                    for (const auto& f : group->get_children()) {
+                        if (f.get() == name) {
+                            continue;
+                        }
+                        if (!f->get_children().empty() && f->get_children().front()->get_type() == cst_type::identifier) {
+                            index.push_back({f->get_children().front().get(), f->get_children().front().get(), "field", type_name_of(f.get())});
+                        }
+                        else {
+                            fields(f.get()); // a union group: its fields belong to the struct
+                        }
+                    }
+                };
+                fields(c.get());
+            }
+        }
+        // every place a struct is named as a type: locals, params, fields, globals, return types.
+        // the parser puts those nodes at the type name
+        std::function<void(cst*)> type_uses = [&](cst* n) {
+            if (n->get_type() == cst_type::structure && n->line != 0) {
+                if (const auto s = struct_decls.find(n->content); s != struct_decls.end() && s->second != n) {
+                    index.push_back({n, s->second->get_children().front().get(), "", ""});
+                }
+            }
+            for (const auto& k : n->get_children()) {
+                type_uses(k.get());
+            }
+        };
+        type_uses(root);
+    }
+
+    static std::string struct_name(std::string t) {
+        while (!t.empty() && (t.back() == '*' || t.back() == ']' || t.back() == '[')) {
+            t.pop_back();
+        }
+        return t;
+    }
+
+    // field `name` of struct `type` (union groups included), or null; its type goes to field_type
+    const cst* linter::find_field(const std::string& type, const std::string& name, std::string& field_type) {
+        const auto s = struct_decls.find(struct_name(type));
+        if (s == struct_decls.end()) {
+            return nullptr;
+        }
+        const cst* field = nullptr;
+        std::function<void(cst*)> find = [&](cst* group) {
+            for (const auto& f : group->get_children()) {
+                if (field || f.get() == group->get_children().front().get() && group == s->second) {
+                    continue;
+                }
+                if (!f->get_children().empty() && f->get_children().front()->get_type() == cst_type::identifier) {
+                    if (f->get_children().front()->content == name) {
+                        field = f->get_children().front().get();
+                        field_type = type_name_of(f.get());
+                    }
+                }
+                else {
+                    find(f.get());
+                }
+            }
+        };
+        find(s->second);
+        return field;
+    }
+
+    // the method a call invokes: `x.m(...)` (the parser rewrites it to `.m(x, ...)`) or
+    // `<expr>.m(...)`. returns the method-name node and `Type::m`
+    std::pair<cst*, std::string> linter::method_of(cst* call) {
+        const auto& kids = call->get_children();
+        if (kids.empty()) {
+            return {};
+        }
+        cst* first = kids.front().get();
+        if (first->get_type() == cst_type::identifier && first->content.starts_with('.') && kids.size() > 1 && kids[1]->get_type() == cst_type::functionargument) {
+            const auto& self = kids[1]->get_children();
+            const std::string recv = self.size() == 1 ? type_of(self.front().get()) : struct_name(infer_type_rpn(to_raw(self)));
+            return {first, recv + "::" + first->content.substr(1)};
+        }
+        if (first->get_type() == cst_type::memberaccess) {
+            const auto& m = first->get_children();
+            if (m.size() < 2 || m.back()->get_type() != cst_type::identifier) {
+                return {};
+            }
+            std::string type = type_of(m.front().get());
+            for (std::size_t i = 1; i + 1 < m.size(); ++i) {
+                if (m[i]->get_type() != cst_type::identifier || !find_field(type, m[i]->content, type)) {
+                    return {};
+                }
+            }
+            return {m.back().get(), struct_name(type) + "::" + m.back()->content};
+        }
+        return {};
+    }
+
+    // the struct an expression evaluates to, or "": enough to follow `a.b().c` for the index
+    std::string linter::type_of(cst* n) {
+        switch (n->get_type()) {
+        case cst_type::identifier:
+            return struct_name(lookup_type(n->content));
+        case cst_type::functioncall:
+            {
+                auto q = method_of(n).second;
+                if (q.empty() && !n->get_children().empty() && n->get_children().front()->get_type() == cst_type::identifier) {
+                    q = n->get_children().front()->content;
+                }
+                const auto r = function_return_types.find(q);
+                return r == function_return_types.end() ? "" : struct_name(r->second);
+            }
+        case cst_type::memberaccess:
+            {
+                const auto& m = n->get_children();
+                if (m.empty()) {
+                    return "";
+                }
+                std::string type = type_of(m.front().get());
+                for (std::size_t i = 1; i < m.size() && m[i]->get_type() == cst_type::identifier; ++i) {
+                    if (!find_field(type, m[i]->content, type)) {
+                        return "";
+                    }
+                }
+                return struct_name(type);
+            }
+        default:
+            return "";
+        }
+    }
+
+    void linter::note_method(cst* call) {
+        const auto [name, qualified] = method_of(call);
+        if (!name || name->line == 0) {
+            return;
+        }
+        if (const auto f = function_decls.find(qualified); f != function_decls.end()) {
+            index.push_back({name, f->second, "", ""});
+        }
+    }
+
+    void linter::note_use(const cst* id) {
+        if (!id || id->line == 0) {
+            return;
+        }
+        for (auto it = decl_stack.rbegin(); it != decl_stack.rend(); ++it) {
+            if (auto f = it->find(id->content); f != it->end()) {
+                if (f->second) {
+                    index.push_back({id, f->second, "", ""});
+                }
+                return;
+            }
+        }
+        if (auto f = function_decls.find(id->content); f != function_decls.end()) {
+            index.push_back({id, f->second, "", ""});
+        }
+    }
+
+    // `a.b.c` or `f().b.c`: each name after the base is a field of the previous one's struct
+    void linter::note_members(cst* access) {
+        const auto& kids = access->get_children();
+        if (kids.empty()) {
+            return;
+        }
+        if (kids.front()->get_type() == cst_type::identifier) {
+            note_use(kids.front().get());
+        }
+        std::string type = type_of(kids.front().get());
+        for (std::size_t i = 1; i < kids.size() && kids[i]->get_type() == cst_type::identifier; ++i) {
+            const cst* field = find_field(type, kids[i]->content, type);
+            if (!field) {
+                return;
+            }
+            if (kids[i]->line != 0) {
+                index.push_back({kids[i].get(), field, "", ""});
+            }
+        }
     }
 
     bool linter::is_declared(const std::string& name) const {
@@ -547,7 +745,27 @@ namespace occult {
         }
     }
 
+    // lint errors are created without a position: give each the innermost node that was being linted
+    void linter::place_errors(std::size_t from, const cst* node) {
+        if (!node || node->line == 0) {
+            return;
+        }
+        for (auto i = from; i < errors.size(); ++i) {
+            if (errors[i].line == 0) {
+                errors[i].file = node->file;
+                errors[i].line = node->line;
+                errors[i].column = node->column;
+            }
+        }
+    }
+
     void linter::lint_expr(cst* node) {
+        const auto before = errors.size();
+        lint_expr_inner(node);
+        place_errors(before, node);
+    }
+
+    void linter::lint_expr_inner(cst* node) {
         if (!node)
             return;
 
@@ -557,6 +775,7 @@ namespace occult {
                 if (!is_declared(node->content) && !known_functions.count(node->content)) {
                     errors.emplace_back("Use of undeclared variable '" + node->content + "'");
                 }
+                note_use(node);
                 break;
             }
 
@@ -566,6 +785,12 @@ namespace occult {
                     const auto& first = node->get_children().front();
                     if (first->get_type() == cst_type::identifier) {
                         const bool is_method_style = !first->content.empty() && first->content.front() == '.';
+                        if (!is_method_style) {
+                            note_use(first.get());
+                        }
+                        else {
+                            note_method(node);
+                        }
                         if (auto fp = fnptr_vars.find(first->content); !is_method_style && fp != fnptr_vars.end() && is_declared(first->content)) {
                             int expected = 0, depth = 0;
                             bool any = false;
@@ -626,6 +851,10 @@ namespace occult {
                             }
                         }
                     }
+                    else if (first->get_type() == cst_type::memberaccess) { // `<expr>.m(...)`
+                        lint_expr(first.get());
+                        note_method(node);
+                    }
                     for (std::size_t i = 1; i < node->get_children().size(); ++i) {
                         lint_expr(node->get_children().at(i).get());
                     }
@@ -641,6 +870,18 @@ namespace occult {
                         if (!is_declared(base->content)) {
                             errors.emplace_back("Use of undeclared variable '" + base->content + "'");
                         }
+                        note_members(node);
+                    }
+                    else {
+                        lint_expr(base.get()); // e.g. f().x
+                        note_members(node);
+                    }
+                    // the field names are identifiers too, but not variables; what follows them
+                    // (`p.x = <expr>`) is an ordinary expression
+                    for (std::size_t i = 1; i < node->get_children().size(); ++i) {
+                        if (node->get_children().at(i)->get_type() != cst_type::identifier) {
+                            lint_expr(node->get_children().at(i).get());
+                        }
                     }
                 }
                 break;
@@ -654,6 +895,7 @@ namespace occult {
                         if (!is_declared(first->content)) {
                             errors.emplace_back("Use of undeclared array '" + first->content + "'");
                         }
+                        note_use(first.get());
                     }
                     else {
                         lint_expr(first.get());
@@ -696,9 +938,9 @@ namespace occult {
         return types_compatible(to, from) || (from == "char" && ints.count(to));
     }
 
-    void linter::check_assignment_type(const std::string& decl_type, const std::string& rhs_type) {
+    void linter::check_assignment_type(const std::string& var, const std::string& decl_type, const std::string& rhs_type) {
         if (!assignable(decl_type, rhs_type)) {
-            errors.emplace_back("Type mismatch: cannot assign '" + rhs_type + "' to variable of type '" + decl_type + "'");
+            errors.emplace_back("Type mismatch: cannot assign '" + rhs_type + "' to variable '" + var + "' of type '" + decl_type + "'");
         }
     }
 
@@ -706,6 +948,7 @@ namespace occult {
         push_scope();
 
         for (const auto& c : block_node->get_children()) {
+            const auto before = errors.size();
             switch (c->get_type()) {
 
             case cst_type::int8_datatype:
@@ -725,7 +968,7 @@ namespace occult {
                     if (!c->get_children().empty()) {
                         const auto& id_node = c->get_children().front();
                         if (id_node->get_type() == cst_type::identifier) {
-                            declare_var(id_node->content, tname);
+                            declare_var(id_node->content, tname, id_node.get());
                             if (!c->fnptr_sig.empty()) {
                                 fnptr_vars[id_node->content] = c->fnptr_sig;
                             }
@@ -742,7 +985,7 @@ namespace occult {
                         if (c->get_children().size() >= 2) {
                             const auto& assign = c->get_children().at(1);
                             if (assign->get_type() == cst_type::assignment && !assign->get_children().empty()) {
-                                check_assignment_type(tname, infer_type_rpn(to_raw(assign->get_children())));
+                                check_assignment_type(c->get_children().front()->content, tname, infer_type_rpn(to_raw(assign->get_children())));
                             }
                         }
                     }
@@ -755,7 +998,7 @@ namespace occult {
                     if (!c->get_children().empty()) {
                         const auto& id_node = c->get_children().front();
                         if (id_node->get_type() == cst_type::identifier) {
-                            declare_var(id_node->content, tname);
+                            declare_var(id_node->content, tname, id_node.get());
                             if (!c->fnptr_sig.empty()) {
                                 fnptr_vars[id_node->content] = c->fnptr_sig;
                             }
@@ -769,7 +1012,7 @@ namespace occult {
                         if (c->get_children().size() >= 2) {
                             const auto& assign = c->get_children().at(1);
                             if (assign->get_type() == cst_type::assignment && !assign->get_children().empty()) {
-                                check_assignment_type(tname, infer_type_rpn(to_raw(assign->get_children())));
+                                check_assignment_type(c->get_children().front()->content, tname, infer_type_rpn(to_raw(assign->get_children())));
                             }
                         }
                     }
@@ -794,7 +1037,7 @@ namespace occult {
                         if (!type_node->get_children().empty()) {
                             const auto& id_node = type_node->get_children().front();
                             if (id_node->get_type() == cst_type::identifier) {
-                                declare_var(id_node->content, type_name_of(type_node.get()) + "[]");
+                                declare_var(id_node->content, type_name_of(type_node.get()) + "[]", id_node.get());
                             }
                         }
                         for (std::size_t i = 1; i < c->get_children().size(); ++i) {
@@ -812,6 +1055,7 @@ namespace occult {
                     else if (const_variables.count(c->content)) {
                         errors.emplace_back("Cannot reassign to const variable '" + c->content + "'");
                     }
+                    note_use(c.get());
                     for (const auto& child : c->get_children()) {
                         lint_expr(child.get());
                     }
@@ -819,7 +1063,7 @@ namespace occult {
                         std::vector<cst*> rhs;
                         for (std::size_t i = 1; i < kids.size(); ++i)
                             rhs.push_back(kids[i].get());
-                        check_assignment_type(lookup_type(c->content), infer_type_rpn(rhs));
+                        check_assignment_type(c->content, lookup_type(c->content), infer_type_rpn(rhs));
                     }
                     break;
                 }
@@ -989,11 +1233,11 @@ namespace occult {
                                 const auto& id_node = init_node->get_children().front();
                                 if (id_node->get_type() == cst_type::identifier) {
                                     const std::string itype = type_name_of(init_node.get());
-                                    declare_var(id_node->content, itype);
+                                    declare_var(id_node->content, itype, id_node.get());
                                     if (init_node->get_children().size() >= 2) {
                                         const auto& init_assign = init_node->get_children().at(1);
                                         if (init_assign->get_type() == cst_type::assignment && !init_assign->get_children().empty()) {
-                                            check_assignment_type(itype, infer_type_rpn(to_raw(init_assign->get_children())));
+                                            check_assignment_type(id_node->content, itype, infer_type_rpn(to_raw(init_assign->get_children())));
                                         }
                                     }
                                 }
@@ -1083,6 +1327,7 @@ namespace occult {
             default:
                 break;
             }
+            place_errors(before, c.get());
         }
 
         pop_scope();
@@ -1109,7 +1354,7 @@ namespace occult {
                         const std::string atype = type_name_of(arg.get());
                         for (const auto& id : arg->get_children()) {
                             if (id->get_type() == cst_type::identifier) {
-                                declare_var(id->content, atype);
+                                declare_var(id->content, atype, id.get(), "param");
                                 if (!arg->fnptr_sig.empty()) {
                                     fnptr_vars[id->content] = arg->fnptr_sig;
                                 }
@@ -1132,6 +1377,7 @@ namespace occult {
 
     bool linter::analyze() {
         collect_functions();
+        index_declarations();
 
         push_scope();
 
@@ -1148,7 +1394,7 @@ namespace occult {
                 if (!c->get_children().empty()) {
                     const auto& id_node = c->get_children().front();
                     if (id_node->get_type() == cst_type::identifier) {
-                        declare_var(id_node->content, tname);
+                        declare_var(id_node->content, tname, id_node.get(), "global");
                         if (!c->fnptr_sig.empty()) {
                             fnptr_vars[id_node->content] = c->fnptr_sig;
                         }
@@ -1165,7 +1411,14 @@ namespace occult {
 
         for (const auto& c : root->get_children()) {
             if (c->get_type() == cst_type::function) {
+                const auto before = errors.size();
                 lint_function(cst::cast_raw<cst_function>(c.get()));
+                place_errors(before, c.get());
+                if (!c->get_children().empty() && c->get_children().front()->get_type() == cst_type::identifier) {
+                    for (auto i = before; i < errors.size(); ++i) {
+                        errors[i].function = c->get_children().front()->content; // lets editors find where it happened
+                    }
+                }
             }
         }
 
