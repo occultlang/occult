@@ -50,7 +50,7 @@ namespace occult {
                            const std::unordered_map<std::string, std::uint32_t>& function_locs,
                            const std::vector<std::string>& undefined,
                            const std::vector<reloc>& relocs,
-                           const std::unordered_map<std::uint64_t, std::string>& string_literals,
+                           const std::vector<std::pair<std::uint64_t, std::string>>& string_literals,
                            const std::vector<std::pair<std::size_t, std::uint64_t>>& string_relocs,
                            const std::vector<std::pair<std::size_t, std::int32_t>>& global_relocs,
                            const std::unordered_map<std::string, std::int32_t>& globals,
@@ -59,26 +59,14 @@ namespace occult {
                            bool writable_text,
                            bool debug) {
         // ---------------------------------------------------------- .rodata
-        // the same shape the linked blob uses: length in eight bytes, then
-        // the content, then eight zeros, so the pointer reads as a C
-        // const char *. sorted by their old address so two runs agree.
         std::vector<std::uint8_t> rodata;
         std::unordered_map<std::uint64_t, std::uint64_t> string_at;
-        {
-            std::vector<std::uint64_t> keys;
-            keys.reserve(string_literals.size());
-            for (const auto& [addr, _] : string_literals) {
-                keys.push_back(addr);
-            }
-            std::sort(keys.begin(), keys.end());
-            for (std::uint64_t addr : keys) {
-                const std::string& content = string_literals.at(addr);
-                const std::uint64_t len = content.size();
-                put(rodata, len);
-                string_at[addr] = rodata.size();
-                rodata.insert(rodata.end(), content.begin(), content.end());
-                rodata.insert(rodata.end(), 8, 0);
-            }
+        for (const auto& [addr, content] : string_literals) {
+            const std::uint64_t len = content.size();
+            put(rodata, len);
+            string_at[addr] = rodata.size();
+            rodata.insert(rodata.end(), content.begin(), content.end());
+            rodata.insert(rodata.end(), 8, 0);
         }
 
         const bool has_init = !init_fn.empty() && function_locs.count(init_fn) > 0;
@@ -208,7 +196,7 @@ namespace occult {
             add_rela(at, sym_data, elfdef::R_X86_64_64, off);
         }
 
-        // no entry stub of our own to call it from, so the C runtime does
+        // no entry stub here, so the C runtime calls it
         std::vector<elfdef::Elf64_Rela> rela_init;
         if (has_init) {
             elfdef::Elf64_Rela r{};
@@ -219,9 +207,6 @@ namespace occult {
         }
 
         // -------------------------------------------------------- the file
-        // a writable code section cannot be called .text: the default linker
-        // script folds that name into the read-only segment. an orphan
-        // section is placed by its flags instead.
         const std::uint32_t name_text = shstr.add(writable_text ? ".occtext" : ".text");
         const std::uint32_t name_rela_text =
             shstr.add(writable_text ? ".rela.occtext" : ".rela.text");

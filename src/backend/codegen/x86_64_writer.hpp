@@ -1,25 +1,15 @@
 #pragma once
-#include <bitset>
+#include <algorithm>
 #include <cstdint>
-#include <iostream>
+#include <initializer_list>
+#include <limits>
+#include <stdexcept>
 #include <type_traits>
+#include <vector>
 #include "writer.hpp"
 #include "x86_64_defs.hpp"
 
-// rewritten entirety of the x64writer to be more readable and understandable
-// will document as i go, more
-// based on https://ref.x86asm.net/coder64.html
-
-// disabled address_size_override 0x67, only calculate using 64-bit addressing
-// for now. (has bug in codegen)
-
-#define REG_RANGE(to_cmp, start, end) (to_cmp >= start && to_cmp <= end)
-
-#define IS_STACK_PTR(dest) (dest == rsp || dest == esp || dest == sp || dest == spl || dest == r12 || dest == r12d || dest == r12w || dest == r12b)
-#define NOT_STACK_PTR(dest) (!IS_STACK_PTR(dest))
-
-#define IS_STACK_BASE_PTR(dest) (dest == rbp || dest == ebp || dest == bp || dest == bpl || dest == r13 || dest == r13d || dest == r13w || dest == r13b)
-#define NOT_STACK_BASE_PTR(dest) (!IS_STACK_BASE_PTR(dest))
+// Instruction encodings follow https://ref.x86asm.net/coder64.html
 
 namespace occult::x86_64 {
     enum class mem_mode : std::uint8_t { none, disp, reg, scaled_index, abs };
@@ -48,6 +38,100 @@ namespace occult::x86_64 {
         }
     };
 
+    // The r/m operand of a ModRM-encoded instruction: a register or a memory
+    // operand, by register number.
+    struct rm_arg {
+        bool is_reg = false;
+        int reg = 0;                // register number 0-15, when is_reg
+        int base = -1, index = -1;  // memory: register numbers, -1 when absent
+        int scale = 1;              // 1, 2, 4 or 8
+        std::int64_t disp = 0;
+        bool rip = false;           // [rip + disp]
+        int disp_size = -1;         // -1 picks the shortest form; 0, 1 or 4 forces that width
+        std::uint8_t seg = 0;       // segment-override prefix byte, 0 for none
+
+        static rm_arg r(int n) {
+            rm_arg a;
+            a.is_reg = true;
+            a.reg = n;
+            return a;
+        }
+    };
+
+    // Encodes one x86-64 instruction. Used by the writer's emitters and by
+    // the text assembler.
+    struct encoder {
+        std::vector<std::uint8_t>& out;
+
+        void byte(std::uint8_t v) { out.push_back(v); }
+        void imm(std::uint64_t v, int n) {
+            for (int i = 0; i < n; ++i) byte(static_cast<std::uint8_t>((v >> (8 * i)) & 0xFF));
+        }
+
+        // [seg] [66] [mandatory] [REX] opcode ModRM [SIB] [disp]. regfield is a
+        // register number or an opcode-extension digit.
+        void modrm(std::uint8_t mandatory, bool p66, bool rexw, std::initializer_list<std::uint8_t> opcode, int regfield, const rm_arg& rm, bool force_rex = false) {
+            if (!rm.is_reg && rm.seg) byte(rm.seg);
+            if (p66) byte(0x66);
+            if (mandatory) byte(mandatory);
+
+            const int rexr = (regfield >> 3) & 1;
+            int rexx = 0, rexb = 0;
+            if (rm.is_reg) {
+                rexb = (rm.reg >> 3) & 1;
+            }
+            else {
+                if (rm.base >= 0) rexb = (rm.base >> 3) & 1;
+                if (rm.index >= 0) rexx = (rm.index >> 3) & 1;
+            }
+            const std::uint8_t rex = static_cast<std::uint8_t>(0x40 | (rexw ? 8 : 0) | (rexr << 2) | (rexx << 1) | rexb);
+            if (rex != 0x40 || force_rex) byte(rex);
+            for (auto o : opcode) byte(o);
+
+            const int reg3 = regfield & 7;
+            if (rm.is_reg) {
+                byte(static_cast<std::uint8_t>(0xC0 | (reg3 << 3) | (rm.reg & 7)));
+                return;
+            }
+            if (rm.rip) {
+                byte(static_cast<std::uint8_t>((reg3 << 3) | 5));
+                imm(static_cast<std::uint64_t>(rm.disp), 4);
+                return;
+            }
+            if (rm.index == 4) throw std::runtime_error("rsp cannot be an index register");
+            const int ss = rm.scale == 8 ? 3 : rm.scale == 4 ? 2 : rm.scale == 2 ? 1 : 0;
+            const int idx = rm.index >= 0 ? (rm.index & 7) : 4;
+            if (rm.base < 0) { // [index*scale + disp32] or [disp32]
+                byte(static_cast<std::uint8_t>((reg3 << 3) | 4));
+                byte(static_cast<std::uint8_t>((ss << 6) | (idx << 3) | 5));
+                imm(static_cast<std::uint64_t>(rm.disp), 4);
+                return;
+            }
+            if (rm.disp < INT32_MIN || rm.disp > INT32_MAX) throw std::runtime_error("displacement does not fit in 32 bits");
+            const int base3 = rm.base & 7;
+            const bool need_sib = rm.index >= 0 || base3 == 4;
+            int mod;
+            if (rm.disp_size >= 0) mod = rm.disp_size == 0 ? 0 : rm.disp_size == 1 ? 1 : 2;
+            else if (rm.disp == 0 && base3 != 5) mod = 0;
+            else if (rm.disp >= -128 && rm.disp <= 127) mod = 1;
+            else mod = 2;
+            byte(static_cast<std::uint8_t>((mod << 6) | (reg3 << 3) | (need_sib ? 4 : base3)));
+            if (need_sib) byte(static_cast<std::uint8_t>((ss << 6) | (idx << 3) | base3));
+            if (mod == 1) imm(static_cast<std::uint64_t>(rm.disp), 1);
+            else if (mod == 2) imm(static_cast<std::uint64_t>(rm.disp), 4);
+        }
+
+        // An opcode that carries the register in its low three bits
+        // (push/pop, mov r, imm, bswap, xchg).
+        void plus_reg(bool p66, bool rexw, std::initializer_list<std::uint8_t> opcode, int reg, bool force_rex = false) {
+            if (p66) byte(0x66);
+            const std::uint8_t rex = static_cast<std::uint8_t>(0x40 | (rexw ? 8 : 0) | ((reg >> 3) & 1));
+            if (rex != 0x40 || force_rex) byte(rex);
+            std::size_t n = 0;
+            for (auto o : opcode) byte(++n == opcode.size() ? static_cast<std::uint8_t>(o + (reg & 7)) : o);
+        }
+    };
+
     template <typename T>
     concept IsGrp = std::is_enum_v<T> || std::is_base_of_v<grp, T>;
 
@@ -61,21 +145,13 @@ namespace occult::x86_64 {
     concept IsUnsignedImm = std::is_integral_v<T> && std::is_unsigned_v<T>;
 
     template <typename T>
-    concept IsSignedImm8 = IsSignedImm<T> && sizeof(T) == 1;
-
-    template <typename T>
-    concept IsUnsignedImm8 = IsUnsignedImm<T> && sizeof(T) == 1;
-
-    template <typename T>
     concept IsSimd128 = std::is_enum_v<T> || std::is_base_of_v<simd128, T>;
 
 #define REG_TO_REG_ARG const IsGrp auto &dest, const IsGrp auto &base
 #define REG_TO_MEM_ARG const IsMem auto &dest, const IsGrp auto &base
 #define MEM_TO_REG_ARG const IsGrp auto &dest, const IsMem auto &base
-#define SIGNED_IMM_TO_REG_ARG const IsGrp auto &dest, const IsSignedImm auto &imm
-#define UNSIGNED_IMM_TO_REG_ARG const IsGrp auto &dest, const IsUnsignedImm auto &imm
-#define SIGNED_IMM_TO_MEM_ARG const IsMem auto &dest, const IsSignedImm auto &imm
-#define UNSIGNED_IMM_TO_MEM_ARG const IsMem auto &dest, const IsUnsignedImm auto &imm
+#define IMM_TO_REG_ARG const IsGrp auto &dest, const std::integral auto &imm
+#define IMM_TO_MEM_ARG const IsMem auto &dest, const std::integral auto &imm
 #define REG_ARG const IsGrp auto& _reg
 #define SIGNED_IMM_ARG const IsSignedImm auto& imm
 #define UNSIGNED_IMM_ARG const IsUnsignedImm auto& imm
@@ -83,919 +159,149 @@ namespace occult::x86_64 {
 #define MEM_ARG const IsMem auto& m
 #define REL32_ARG const std::uint32_t& target_address
 #define REG_TO_SIMD128_ARG const IsSimd128 auto &dest, const IsGrp auto &base
-#define SIMD128_TO_REG_ARG const IsGrp auto &dest, const IsSimd128 auto &base
 #define SIMD128_TO_SIMD128_ARG const IsSimd128 auto &dest, const IsGrp auto &base
 #define SIMD128_TO_MEM_ARG const IsMem auto &dest, const IsSimd128 auto &base
 #define MEM_TO_SIMD128_ARG const IsSimd128 auto &dest, const IsMem auto &base
 
     class x86_64_writer : public writer {
-        enum class imm_mode : std::uint8_t {
-            do_8,
-            do_16,
-            no_64,
-            normal,
-        };
+        enum class imm_mode : std::uint8_t { do_8, do_16, no_64, normal };
 
-        template <typename IntType = std::int8_t>
-        void emit_imm(IntType imm, const int size) {
-            for (int i = 0; i < size; ++i) {
-                push_byte(static_cast<uint8_t>((static_cast<std::uint64_t>(imm) >> (i * 8)) & 0xFF));
-            }
+        encoder enc{code};
+
+        // grp lays its registers out in bands of eight: rax.., eax.., ax.., al..,
+        // then the same four widths again for r8-r15.
+        static int reg_num(grp g) {
+            const auto v = static_cast<std::uint8_t>(g);
+            return (v & 7) | (v >= static_cast<std::uint8_t>(r8) && v <= static_cast<std::uint8_t>(r15b) ? 8 : 0);
         }
-
-        template <typename IntType = std::int8_t> // template if we want to use
-                                                  // unsigned values
-        void emit_imm8(IntType imm) {
-            emit_imm<IntType>(imm, 1);
+        static int reg_bits(grp g) {
+            static constexpr int bits[4] = {64, 32, 16, 8};
+            return bits[(static_cast<std::uint8_t>(g) >> 3) & 3];
         }
+        // spl, bpl, sil and dil are only reachable with a REX prefix
+        static bool rex8(grp g) { return g >= spl && g <= dil; }
 
-        template <typename IntType = std::int16_t>
-        void emit_imm16(IntType imm) {
-            emit_imm<IntType>(imm, 2);
-        }
+        // The low `size` bytes of the value, extended by its own signedness.
+        void emit_imm(std::integral auto imm, const int size) { enc.imm(static_cast<std::uint64_t>(imm), size); }
 
-        template <typename IntType = std::int32_t>
-        void emit_imm32(IntType imm) {
-            emit_imm<IntType>(imm, 4);
-        }
-
-        template <typename IntType = std::int64_t>
-        void emit_imm64(IntType imm) {
-            emit_imm<IntType>(imm, 8);
-        }
-
-#define CHECK_2BYTE_OPCODE_PREFIX_AND_PUSH                                                                                                                                                                                                     \
-    if (is_2bOPC) {                                                                                                                                                                                                                            \
-        push_byte(k2ByteOpcodePrefix);                                                                                                                                                                                                         \
-    }
-
-        void emit_reg_to_reg(const opcode& op8, const opcode& op, const grp& dest, const grp& base, const bool is_2bOPC = false) {
-            if (REG_RANGE(dest, r8b, r15b) || REG_RANGE(dest, al, dil) || REG_RANGE(base, r8b, r15b) || REG_RANGE(base, al, dil)) {
-                if (REG_RANGE(dest, r8b, r15b) && REG_RANGE(base, r8b, r15b)) {
-                    push_byte(rex_rb);
-                    CHECK_2BYTE_OPCODE_PREFIX_AND_PUSH
-                }
-                else if (REG_RANGE(dest, r8b, r15b)) {
-                    push_byte(rex_b);
-                    CHECK_2BYTE_OPCODE_PREFIX_AND_PUSH
-                }
-                else if (REG_RANGE(base, r8b, r15b)) {
-                    push_byte(rex_r);
-                    CHECK_2BYTE_OPCODE_PREFIX_AND_PUSH
-                }
-                else {
-                    CHECK_2BYTE_OPCODE_PREFIX_AND_PUSH
-                }
-
-                push_byte(op8);
-                push_byte(modrm(mod_field::register_direct, rebase_register(dest), rebase_register(base)));
-            }
-            else if (REG_RANGE(dest, r8w, r15w) || REG_RANGE(dest, ax, di) || REG_RANGE(base, r8w, r15w) || REG_RANGE(base, ax, di)) {
-                push_byte(other_prefix::operand_size_override); // 16-bit operand size
-
-                if (REG_RANGE(dest, r8w, r15w) && REG_RANGE(base, r8w, r15w)) {
-                    push_byte(rex_rb);
-                    CHECK_2BYTE_OPCODE_PREFIX_AND_PUSH
-                }
-                else if (REG_RANGE(dest, r8w, r15w)) {
-                    push_byte(rex_b);
-                    CHECK_2BYTE_OPCODE_PREFIX_AND_PUSH
-                }
-                else if (REG_RANGE(base, r8w, r15w)) {
-                    push_byte(rex_r);
-                    CHECK_2BYTE_OPCODE_PREFIX_AND_PUSH
-                }
-                else {
-                    CHECK_2BYTE_OPCODE_PREFIX_AND_PUSH
-                }
-
-                push_byte(op);
-                push_byte(modrm(mod_field::register_direct, rebase_register(dest), rebase_register(base)));
-            }
-            else if (REG_RANGE(dest, r8d, r15d) || REG_RANGE(dest, eax, edi) || REG_RANGE(base, r8d, r15d) || REG_RANGE(base, eax, edi)) {
-                if (REG_RANGE(dest, r8d, r15d) && REG_RANGE(base, r8d, r15d)) {
-                    push_byte(rex_rb);
-                    CHECK_2BYTE_OPCODE_PREFIX_AND_PUSH
-                }
-                else if (REG_RANGE(dest, r8d, r15d)) {
-                    push_byte(rex_b);
-                    CHECK_2BYTE_OPCODE_PREFIX_AND_PUSH
-                }
-                else if (REG_RANGE(base, r8d, r15d)) {
-                    push_byte(rex_r);
-                    CHECK_2BYTE_OPCODE_PREFIX_AND_PUSH
-                }
-                else {
-                    CHECK_2BYTE_OPCODE_PREFIX_AND_PUSH
-                }
-
-                push_byte(op);
-                push_byte(modrm(mod_field::register_direct, rebase_register(dest), rebase_register(base)));
-            }
-            else if (REG_RANGE(dest, r8, r15) || REG_RANGE(dest, rax, rdi) || REG_RANGE(base, r8, r15) || REG_RANGE(base, rax, rdi)) {
-                if (REG_RANGE(dest, r8, r15) && REG_RANGE(base, r8, r15)) {
-                    push_byte(rex_wrb);
-                    CHECK_2BYTE_OPCODE_PREFIX_AND_PUSH
-                }
-                else if (REG_RANGE(dest, r8, r15)) {
-                    push_byte(rex_wb);
-                    CHECK_2BYTE_OPCODE_PREFIX_AND_PUSH
-                }
-                else if (REG_RANGE(base, r8, r15)) {
-                    push_byte(rex_wr);
-                    CHECK_2BYTE_OPCODE_PREFIX_AND_PUSH
-                }
-                else {
-                    push_byte(rex_w);
-                    CHECK_2BYTE_OPCODE_PREFIX_AND_PUSH
-                }
-
-                push_byte(op);
-                push_byte(modrm(mod_field::register_direct, rebase_register(dest), rebase_register(base)));
-            }
-        }
-
-        void emit_reg_to_simd128(const float_opcode_2b& op, const grp& dest, const simd128& base, std::vector<std::uint8_t> prefix_special_2b, const bool is_2bOPC = true) {
-
-            push_bytes(prefix_special_2b);
-
-            bool simd_ext = static_cast<std::uint8_t>(base) >= 8;
-
-            if (REG_RANGE(dest, r8, r15)) {
-                push_byte(simd_ext ? rex_wrb : rex_wb);
-            }
-            else if (REG_RANGE(dest, rax, rdi)) {
-                push_byte(simd_ext ? rex_wr : rex_w);
-            }
-            else if (REG_RANGE(dest, r8d, r15d)) {
-                push_byte(simd_ext ? static_cast<std::uint8_t>(static_cast<std::uint8_t>(rex_b) | rex_bits::r) : rex_b);
-            }
-            else if (simd_ext) {
-                push_byte(rex_r);
-            }
-
-            CHECK_2BYTE_OPCODE_PREFIX_AND_PUSH
-
-            push_byte(op);
-            push_byte(modrm(mod_field::register_direct, base, rebase_register(dest)));
-        }
-
-        /*void check_simd128_r2m(const float_opcode_2b& op, const mem& dest, const
-        simd128& src) { return;
-        }*/
-
-        // Returns REX byte for SIMD-to-SIMD ops (no REX.W), or 0 if no REX needed
-        std::uint8_t simd_rex(const auto& dest, const auto& base) {
-            std::uint8_t rex = 0;
-            if (static_cast<std::uint8_t>(dest) >= 8)
-                rex |= rex_bits::r;
-            if (static_cast<std::uint8_t>(base) >= 8)
-                rex |= rex_bits::b;
-            if (rex)
-                rex |= 0x40;
-            return rex;
-        }
-
-        void print_binary(uint8_t value) { std::cout << std::bitset<8>(value) << '\n'; }
-
-        void print_modrm_debug(uint8_t modrm_byte, uint8_t reg_field, uint8_t rm_field, uint8_t mod) {
-            std::cout << "ModR/M byte: ";
-            print_binary(modrm_byte);
-
-            std::cout << "breakdown: ";
-            std::cout << std::bitset<2>(static_cast<uint8_t>(mod)) << " ";
-            std::cout << std::bitset<3>(reg_field) << " ";
-            std::cout << std::bitset<3>(rm_field) << " = 0x" << std::hex << std::uppercase << +modrm_byte << std::dec << "\n";
-        }
-
-        void emit_simd128_to_mem(const opcode& op, const simd128& xmm, const mem& m, const std::vector<std::uint8_t>& prefix) {
-            const std::uint8_t reg = static_cast<std::uint8_t>(xmm) & 0xF;
-            push_bytes(prefix);
-
+        // Fixed displacement widths: [reg + disp] is disp32; a bare [reg] gets disp8 0 unless an immediate follows
+        static rm_arg rm_of(const mem& m, const bool before_imm = false) {
+            rm_arg a;
             if (m.reg == rip) {
-                if (reg >= 8) push_byte(0x40 | rex_bits::r);
-                push_bytes({k2ByteOpcodePrefix, static_cast<std::uint8_t>(op)});
-                push_byte(static_cast<std::uint8_t>(((reg & 7) << 3) | 0b101));
-                emit_imm32(m.disp);
-                return;
+                a.rip = true;
+                a.disp = m.disp;
+                return a;
             }
-
-            const auto full = [](grp g) -> std::uint8_t {
-                const auto v = static_cast<std::uint8_t>(g);
-                if (v >= static_cast<std::uint8_t>(r8) && v <= static_cast<std::uint8_t>(r15)) return 8 + (v - static_cast<std::uint8_t>(r8));
-                return v & 7;
-            };
-
-            const std::uint8_t base = full(m.reg);
-            const bool has_index = (m.mode == mem_mode::scaled_index);
-            const std::uint8_t index = has_index ? full(m.index) : 0b100;
-            const std::int32_t disp = (m.mode == mem_mode::disp || m.second_mode == mem_mode::disp) ? m.disp : 0;
-
-            std::uint8_t rex = 0;
-            if (reg >= 8) rex |= rex_bits::r;
-            if (has_index && index >= 8) rex |= rex_bits::x;
-            if (base >= 8) rex |= rex_bits::b;
-            if (rex) push_byte(0x40 | rex);
-
-            push_bytes({k2ByteOpcodePrefix, static_cast<std::uint8_t>(op)});
-
-            std::uint8_t mod;
-            if (disp == 0 && (base & 7) != 0b101) mod = 0b00;
-            else if (disp >= -128 && disp <= 127) mod = 0b01;
-            else mod = 0b10;
-
-            const bool need_sib = has_index || (base & 7) == 0b100;
-            push_byte(static_cast<std::uint8_t>((mod << 6) | ((reg & 7) << 3) | (need_sib ? 0b100 : (base & 7))));
-
-            if (need_sib) {
-                // mem::scale holds the raw SIB.ss bits, same as the GP encoder's sib()
-                const std::uint8_t ss = has_index ? static_cast<std::uint8_t>(m.scale & 3) : 0;
-                push_byte(static_cast<std::uint8_t>((ss << 6) | ((index & 7) << 3) | (base & 7)));
+            a.base = reg_num(m.reg);
+            const int base3 = a.base & 7;
+            if (m.mode == mem_mode::scaled_index) {
+                a.index = reg_num(m.index);
+                a.scale = 1 << (m.scale & 3); // mem::scale holds the raw SIB.ss bits
+                a.disp = m.disp;
+                a.disp_size = (m.second_mode == mem_mode::disp || base3 == 5) ? 4 : 0;
             }
-
-            if (mod == 0b01) emit_imm8(static_cast<std::int8_t>(disp));
-            else if (mod == 0b10) emit_imm32(disp);
+            else if (m.mode == mem_mode::disp) {
+                a.disp = m.disp;
+                a.disp_size = 4;
+            }
+            else {
+                a.disp_size = base3 == 5 ? 1 : (base3 == 4 || before_imm) ? 0 : 1;
+            }
+            return a;
         }
 
-        void check_reg_r2m_simd(const opcode& op8, const opcode& op, const mem& dest, const grp& base, const bool is_2bOPC = false, const std::vector<std::uint8_t>& prefix = {}, bool simd_extended = false) {
-            if (debug) {
-                std::cout << "is_2bOPC: " << is_2bOPC << std::endl;
-            }
-
-            auto emit_2b = [&]() {
-                push_bytes(prefix);
-                push_byte(k2ByteOpcodePrefix);
-            };
-
-            const bool dest_r8b = REG_RANGE(dest.reg, r8b, r15b);
-            const bool dest_8 = REG_RANGE(dest.reg, al, dil);
-            const bool dest_r8w = REG_RANGE(dest.reg, r8w, r15w);
-            const bool dest_16 = REG_RANGE(dest.reg, ax, di);
-            const bool dest_r8d = REG_RANGE(dest.reg, r8d, r15d);
-            const bool dest_32 = REG_RANGE(dest.reg, eax, edi);
-            const bool dest_r8q = REG_RANGE(dest.reg, r8, r15);
-            const bool dest_64 = REG_RANGE(dest.reg, rax, rdi);
-
-            const bool base_r8b = REG_RANGE(base, r8b, r15b);
-            const bool base_8 = REG_RANGE(base, al, dil);
-            const bool base_r8w = REG_RANGE(base, r8w, r15w);
-            const bool base_16 = REG_RANGE(base, ax, di);
-            const bool base_r8d = REG_RANGE(base, r8d, r15d);
-            const bool base_32 = REG_RANGE(base, eax, edi);
-            const bool base_r8q = REG_RANGE(base, r8, r15);
-            const bool base_64 = REG_RANGE(base, rax, rdi);
-
-            const bool index_r8q = dest.mode == mem_mode::scaled_index && REG_RANGE(dest.index, r8, r15);
-            const bool index_64 = dest.mode == mem_mode::scaled_index && REG_RANGE(dest.index, rax, rdi);
-
-            std::uint8_t rex = rex::rex_base;
-
-            if (dest_r8b || dest_8 || base_r8b || base_8) {
-                bool needs_rex = false;
-                if (dest_r8b)
-                    rex |= rex_bits::b;
-                if (base_r8b)
-                    rex |= rex_bits::r;
-                if (simd_extended)
-                    rex |= rex_bits::r;
-                if (index_r8q)
-                    rex |= rex_bits::x;
-                if (dest.reg == spl || dest.reg == bpl || dest.reg == sil || dest.reg == dil || base == spl || base == bpl || base == sil || base == dil) {
-                    needs_rex = true;
-                }
-                if (needs_rex || rex != rex::rex_base)
-                    push_byte(rex);
-
-                emit_2b();
-                push_byte(op8);
-
-                return;
-            }
-
-            if (dest_r8w || dest_16 || base_r8w || base_16) {
-                push_byte(other_prefix::operand_size_override);
-                if (dest_r8w)
-                    rex |= rex_bits::b;
-                if (base_r8w)
-                    rex |= rex_bits::r;
-                if (simd_extended)
-                    rex |= rex_bits::r;
-                if (index_r8q)
-                    rex |= rex_bits::x;
-                if (rex != rex::rex_base)
-                    push_byte(rex);
-
-                emit_2b();
-                push_byte(op);
-
-                return;
-            }
-
-            if (dest_r8d || dest_32 || base_r8d || base_32) {
-                if (dest_r8d)
-                    rex |= rex_bits::b;
-                if (base_r8d)
-                    rex |= rex_bits::r;
-                if (simd_extended)
-                    rex |= rex_bits::r;
-                if (index_r8q)
-                    rex |= rex_bits::x;
-                if (rex != rex::rex_base)
-                    push_byte(rex);
-
-                emit_2b();
-                push_byte(op);
-
-                return;
-            }
-
-            if (dest_r8q || dest_64 || base_r8q || base_64 || index_r8q || index_64) {
-                rex |= rex_bits::w;
-                if (dest_r8q)
-                    rex |= rex_bits::b;
-                if (base_r8q)
-                    rex |= rex_bits::r;
-                if (simd_extended)
-                    rex |= rex_bits::r;
-                if (index_r8q)
-                    rex |= rex_bits::x;
-
-                push_byte(rex);
-                emit_2b();
-                push_byte(op);
-
-                return;
-            }
-
-            if (dest.reg == sp || dest.reg == esp || dest.reg == rsp || dest.reg == spl || base == sp || base == esp || base == rsp || base == spl) {
-                if (dest.reg == sp || base == sp) {
-                    push_byte(other_prefix::operand_size_override);
-                }
-                else if (dest.reg == rsp || dest.reg == spl || base == rsp || base == spl) {
-                    rex |= rex_bits::w;
-                    if (simd_extended)
-                        rex |= rex_bits::r;
-                    push_byte(rex);
-                }
-
-                emit_2b();
-                push_byte((dest.reg == spl || base == spl) ? op8 : op);
-
-                return;
-            }
-
-            if (simd_extended) {
-                push_byte(static_cast<std::uint8_t>(static_cast<std::uint8_t>(rex::rex_base) | rex_bits::r));
-            }
-            emit_2b();
-            push_byte(op);
+        // One ModRM instruction of the given operand size: op8 for bytes, op otherwise.
+        void emit_op(const int bits, const std::uint8_t op8, const std::uint8_t op, const bool two_byte, const int regfield, const rm_arg& rm, const bool force_rex = false) {
+            const std::uint8_t o = bits == 8 ? op8 : op;
+            if (two_byte) enc.modrm(0, bits == 16, bits == 64, {k2ByteOpcodePrefix, o}, regfield, rm, force_rex);
+            else enc.modrm(0, bits == 16, bits == 64, {o}, regfield, rm, force_rex);
         }
 
-        void check_reg_r2m(const opcode& op8, const opcode& op, const mem& dest, const grp& base, const bool is_2bOPC = false) {
-            auto emit_2b = [&]() {
-                if (is_2bOPC)
-                    push_byte(k2ByteOpcodePrefix);
-            };
-
-            const bool dest_r8b = REG_RANGE(dest.reg, r8b, r15b);
-            const bool dest_8 = REG_RANGE(dest.reg, al, dil);
-            const bool dest_r8w = REG_RANGE(dest.reg, r8w, r15w);
-            const bool dest_16 = REG_RANGE(dest.reg, ax, di);
-            const bool dest_r8d = REG_RANGE(dest.reg, r8d, r15d);
-            const bool dest_32 = REG_RANGE(dest.reg, eax, edi);
-            const bool dest_r8q = REG_RANGE(dest.reg, r8, r15);
-            const bool dest_64 = REG_RANGE(dest.reg, rax, rdi);
-
-            const bool base_r8b = REG_RANGE(base, r8b, r15b);
-            const bool base_8 = REG_RANGE(base, al, dil);
-            const bool base_r8w = REG_RANGE(base, r8w, r15w);
-            const bool base_16 = REG_RANGE(base, ax, di);
-            const bool base_r8d = REG_RANGE(base, r8d, r15d);
-            const bool base_32 = REG_RANGE(base, eax, edi);
-            const bool base_r8q = REG_RANGE(base, r8, r15);
-            const bool base_64 = REG_RANGE(base, rax, rdi);
-
-            const bool index_r8q = dest.mode == mem_mode::scaled_index && REG_RANGE(dest.index, r8, r15);
-            const bool index_64 = dest.mode == mem_mode::scaled_index && REG_RANGE(dest.index, rax, rdi);
-
-            std::uint8_t rex = rex::rex_base;
-
-            if (dest_r8b || dest_8 || base_r8b || base_8) {
-                bool needs_rex = false;
-                if (dest_r8b)
-                    rex |= rex_bits::b;
-                if (base_r8b)
-                    rex |= rex_bits::r;
-                if (index_r8q)
-                    rex |= rex_bits::x;
-                if (dest.reg == spl || dest.reg == bpl || dest.reg == sil || dest.reg == dil || base == spl || base == bpl || base == sil || base == dil) {
-                    needs_rex = true;
-                }
-                // an extended register needs the prefix as much as sil/dil do
-                if (needs_rex || rex != rex::rex_base)
-                    push_byte(rex);
-
-                emit_2b();
-                push_byte(op8);
-
-                return;
-            }
-
-            if (dest_r8w || dest_16 || base_r8w || base_16) {
-                push_byte(other_prefix::operand_size_override);
-                if (dest_r8w)
-                    rex |= rex_bits::b;
-                if (base_r8w)
-                    rex |= rex_bits::r;
-                if (index_r8q)
-                    rex |= rex_bits::x;
-                if (rex != rex::rex_base)
-                    push_byte(rex);
-
-                emit_2b();
-                push_byte(op);
-
-                return;
-            }
-
-            if (dest_r8d || dest_32 || base_r8d || base_32) {
-                if (dest_r8d)
-                    rex |= rex_bits::b;
-                if (base_r8d)
-                    rex |= rex_bits::r;
-                if (index_r8q)
-                    rex |= rex_bits::x;
-                if (rex != rex::rex_base)
-                    push_byte(rex);
-
-                emit_2b();
-                push_byte(op);
-
-                return;
-            }
-
-            if (dest_r8q || dest_64 || base_r8q || base_64 || index_r8q || index_64) {
-                rex |= rex_bits::w;
-                if (dest_r8q)
-                    rex |= rex_bits::b;
-                if (base_r8q)
-                    rex |= rex_bits::r;
-                if (index_r8q)
-                    rex |= rex_bits::x;
-
-                push_byte(rex);
-                emit_2b();
-                push_byte(op);
-
-                return;
-            }
-
-            if (dest.reg == sp || dest.reg == esp || dest.reg == rsp || dest.reg == spl || base == sp || base == esp || base == rsp || base == spl) {
-                if (dest.reg == sp || base == sp) {
-                    push_byte(other_prefix::operand_size_override);
-                }
-                else if (dest.reg == rsp || dest.reg == spl || base == rsp || base == spl) {
-                    rex |= rex_bits::w;
-                    push_byte(rex);
-                }
-
-                emit_2b();
-                push_byte((dest.reg == spl || base == spl) ? op8 : op);
-
-                return;
-            }
-
-            push_byte(rex_bits::w);
-            emit_2b();
-            push_byte(op);
+        // dest is ModRM.rm and base is ModRM.reg. The operand size is the
+        // narrower of the two, so an opcode-extension digit can stand in for base.
+        void emit_reg_to_reg(const std::uint8_t op8, const std::uint8_t op, const grp& dest, const grp& base, const bool two_byte = false) {
+            const int bits = std::min(reg_bits(dest), reg_bits(base));
+            emit_op(bits, op8, op, two_byte, reg_num(base), rm_arg::r(reg_num(dest)), bits == 8 && (rex8(dest) || rex8(base)));
         }
 
-        void emit_reg_to_mem(const opcode& op8, const opcode& op, const mem& dest, const grp& base, const bool is_2bOPC = false) {
-            if (dest.reg == rip) { // rip relative
-                check_reg_r2m(op8, op, dest, base, is_2bOPC);
-                push_byte(modrm(mod_field::indirect, rm_field::rip_relative, rebase_register(base)));
-                emit_imm32(dest.disp);
-            }
-            else if (NOT_STACK_PTR(dest.reg) && NOT_STACK_BASE_PTR(dest.reg) && dest.mode == mem_mode::reg) {
-                // [reg] (this was broken, i had to change to disp8???)
-                if (debug)
-                    std::cout << "Emitting register based addressing for memory\n\tDest: " << reg_to_string(base) << "\n\tSource: [" << reg_to_string(dest.reg) << "]\n\tMode = mem_mode::reg;\n";
-
-                check_reg_r2m(op8, op, dest, base, is_2bOPC);
-
-                if (debug)
-                    std::cout << "Rebased (Source): " << reg_to_string(rebase_register(base)) << std::endl;
-
-                if (debug)
-                    std::cout << "Rebased (Dest): " << reg_to_string(rebase_register(dest.reg)) << std::endl;
-
-                push_byte(modrm(mod_field::disp8, rebase_register(dest.reg), rebase_register(base)));
-                push_byte(0);
-            }
-            else if (IS_STACK_BASE_PTR(dest.reg) && NOT_STACK_PTR(dest.reg) && dest.mode == mem_mode::reg) {
-                // [rbp]
-                check_reg_r2m(op8, op, dest, base, is_2bOPC);
-                push_byte(modrm(mod_field::disp8, rebase_register(dest.reg), rebase_register(base)));
-                emit_imm8(0);
-            }
-            else if (NOT_STACK_BASE_PTR(dest.reg) && IS_STACK_PTR(dest.reg) && dest.mode == mem_mode::reg) {
-                // [rsp]
-                check_reg_r2m(op8, op, dest, base, is_2bOPC);
-                push_byte(modrm(mod_field::indirect, rm_field::indexed, rebase_register(base)));
-                push_byte(sib(0, kSpecialSIBIndex, rebase_register(dest.reg)));
-            }
-            else if (NOT_STACK_PTR(dest.reg) && dest.mode == mem_mode::disp) {
-                // [reg + disp32] (we are always going to do disp32)
-                check_reg_r2m(op8, op, dest, base, is_2bOPC);
-                push_byte(modrm(mod_field::disp32, rebase_register(dest.reg), rebase_register(base)));
-                emit_imm32(dest.disp);
-            }
-            else if (IS_STACK_PTR(dest.reg) && dest.mode == mem_mode::disp) { // [rsp + disp32]
-                check_reg_r2m(op8, op, dest, base, is_2bOPC);
-                push_byte(modrm(mod_field::disp32, rm_field::indexed, rebase_register(base)));
-                push_byte(sib(0, kSpecialSIBIndex, rebase_register(dest.reg)));
-                emit_imm32(dest.disp);
-            }
-            else if (dest.mode == mem_mode::scaled_index && dest.second_mode == mem_mode::none) { // [reg + SIB]
-                check_reg_r2m(op8, op, dest, base, is_2bOPC);
-                if (IS_STACK_BASE_PTR(dest.reg)) {
-                    push_byte(modrm(mod_field::disp32, rm_field::indexed, rebase_register(base)));
-                    push_byte(sib(dest.scale, dest.index, rebase_register(dest.reg)));
-                    emit_imm32(dest.disp);
-                }
-                else {
-                    push_byte(modrm(mod_field::indirect, rm_field::indexed, rebase_register(base)));
-                    push_byte(sib(dest.scale, dest.index, rebase_register(dest.reg)));
-                }
-            }
-            else if (dest.mode == mem_mode::scaled_index && dest.second_mode == mem_mode::disp) {
-                // [reg + SIB + disp]
-                check_reg_r2m(op8, op, dest, base, is_2bOPC);
-                push_byte(modrm(mod_field::disp32, rm_field::indexed, rebase_register(base)));
-                push_byte(sib(dest.scale, dest.index, rebase_register(dest.reg)));
-                emit_imm32(dest.disp);
-            }
+        void emit_reg_to_mem(const std::uint8_t op8, const std::uint8_t op, const mem& dest, const grp& base, const bool two_byte = false) {
+            const int bits = std::min(reg_bits(dest.reg), reg_bits(base));
+            emit_op(bits, op8, op, two_byte, reg_num(base), rm_of(dest), bits == 8 && (rex8(dest.reg) || rex8(base)));
         }
 
-        template <std::integral T>
-        void emit_reg_imm(const opcode& op8, const opcode& op, const grp& dest, const T& imm, const rm_field& rm, const bool is_signed = true, const imm_mode im_m = imm_mode::normal) {
-            if (REG_RANGE(dest, r8b, r15b) || REG_RANGE(dest, al, dil)) {
-                if (REG_RANGE(dest, r8b, r15b)) {
-                    push_byte(rex_b);
-                }
+        // An instruction picked by an opcode-extension digit in ModRM.reg
+        void emit_group(const std::uint8_t op8, const std::uint8_t op, const int digit, const grp& r, const bool two_byte = false) { emit_reg_to_reg(op8, op, r, static_cast<grp>(digit), two_byte); }
+        void emit_group(const std::uint8_t op8, const std::uint8_t op, const int digit, const mem& m, const bool two_byte = false) { emit_reg_to_mem(op8, op, m, static_cast<grp>(digit), two_byte); }
 
-                push_byte(op8);
-                push_byte(modrm(mod_field::register_direct, rebase_register(dest), rm));
-
-                if (is_signed) {
-                    emit_imm8(imm);
-                }
-                else {
-                    emit_imm8<std::uint8_t>(imm);
-                }
-            }
-            else if (REG_RANGE(dest, r8w, r15w) || REG_RANGE(dest, ax, di)) {
-                push_byte(other_prefix::operand_size_override); // 16-bit operand size
-                if (REG_RANGE(dest, r8w, r15w)) {
-                    push_byte(rex_b);
-                }
-
-                push_byte(op);
-                push_byte(modrm(mod_field::register_direct, rebase_register(dest), rm));
-
-                if (im_m == imm_mode::do_8) {
-                    if (is_signed) {
-                        emit_imm8(imm);
-                    }
-                    else {
-                        emit_imm8<std::uint8_t>(imm);
-                    }
-                }
-                else {
-                    if (is_signed) {
-                        emit_imm16(imm);
-                    }
-                    else {
-                        emit_imm16<std::uint16_t>(imm);
-                    }
-                }
-            }
-            else if (REG_RANGE(dest, r8d, r15d) || REG_RANGE(dest, eax, edi)) {
-                if (REG_RANGE(dest, r8d, r15d)) {
-                    push_byte(rex_b);
-                }
-
-                push_byte(op);
-                push_byte(modrm(mod_field::register_direct, rebase_register(dest), rm));
-
-                if (im_m == imm_mode::do_8) {
-                    if (is_signed) {
-                        emit_imm8(imm);
-                    }
-                    else {
-                        emit_imm8<std::uint8_t>(imm);
-                    }
-                }
-                else {
-                    if (is_signed) {
-                        emit_imm32(imm);
-                    }
-                    else {
-                        emit_imm32<std::uint32_t>(imm);
-                    }
-                }
-            }
-            else if (REG_RANGE(dest, r8, r15) || REG_RANGE(dest, rax, rdi)) {
-                if (REG_RANGE(dest, r8, r15)) {
-                    push_byte(rex_wb);
-                }
-                else {
-                    push_byte(rex_w);
-                }
-
-                push_byte(op);
-                push_byte(modrm(mod_field::register_direct, rebase_register(dest), rm));
-
-                if (im_m == imm_mode::no_64) {
-                    if (is_signed) {
-                        emit_imm32(imm);
-                    }
-                    else {
-                        emit_imm32<std::uint32_t>(imm);
-                    }
-                }
-                else if (im_m == imm_mode::do_8) {
-                    if (is_signed) {
-                        emit_imm8(imm);
-                    }
-                    else {
-                        emit_imm8<std::uint8_t>(imm);
-                    }
-                }
-                else if (im_m == imm_mode::normal) {
-                    if (is_signed) {
-                        emit_imm64(imm);
-                    }
-                    else {
-                        emit_imm64<std::uint64_t>(imm);
-                    }
-                }
-            }
+        void emit_reg_imm(const std::uint8_t op8, const std::uint8_t op, const grp& dest, const std::integral auto imm, const int digit, const imm_mode im_m = imm_mode::normal) {
+            const int bits = reg_bits(dest);
+            emit_op(bits, op8, op, false, digit, rm_arg::r(reg_num(dest)), bits == 8 && rex8(dest));
+            if (bits == 8 || im_m == imm_mode::do_8) emit_imm(imm, 1);
+            else if (bits == 16) emit_imm(imm, 2);
+            else if (bits == 32 || im_m == imm_mode::no_64) emit_imm(imm, 4);
+            else emit_imm(imm, 8);
         }
 
-        // uses OP + REG & prefixes for correct registers & requires no MOD/RM
-        template <std::integral T>
-        void emit_reg_imm_basic(const opcode& op8, const opcode& op, const grp& dest, const T& imm, bool is_signed = true) {
-            if (REG_RANGE(dest, r8b, r15b) || REG_RANGE(dest, al, dil)) {
-                if (REG_RANGE(dest, r8b, r15b)) {
-                    push_byte(rex_b);
-                }
-
-                push_byte(static_cast<std::uint8_t>(op8) + static_cast<std::uint8_t>(rebase_register(dest)));
-
-                if (is_signed) {
-                    emit_imm8(imm);
-                }
-                else {
-                    emit_imm8<std::uint8_t>(imm);
-                }
-            }
-            else if (REG_RANGE(dest, r8w, r15w) || REG_RANGE(dest, ax, di)) {
-                push_byte(other_prefix::operand_size_override); // 16-bit operand size
-                if (REG_RANGE(dest, r8w, r15w)) {
-                    push_byte(rex_b);
-                }
-
-                push_byte(static_cast<std::uint8_t>(op) + static_cast<std::uint8_t>(rebase_register(dest)));
-
-                if (is_signed) {
-                    emit_imm16(imm);
-                }
-                else {
-                    emit_imm16<std::uint16_t>(imm);
-                }
-            }
-            else if (REG_RANGE(dest, r8d, r15d) || REG_RANGE(dest, eax, edi)) {
-                if (REG_RANGE(dest, r8d, r15d)) {
-                    push_byte(rex_b);
-                }
-
-                push_byte(static_cast<std::uint8_t>(op) + static_cast<std::uint8_t>(rebase_register(dest)));
-
-                if (is_signed) {
-                    emit_imm32(imm);
-                }
-                else {
-                    emit_imm32<std::uint32_t>(imm);
-                }
-            }
-            else if (REG_RANGE(dest, r8, r15) || REG_RANGE(dest, rax, rdi)) {
-                if (REG_RANGE(dest, r8, r15)) {
-                    push_byte(rex_wb);
-                }
-                else {
-                    push_byte(rex_w);
-                }
-
-                push_byte(static_cast<std::uint8_t>(op) + static_cast<std::uint8_t>(rebase_register(dest)));
-
-                if (is_signed) {
-                    emit_imm64(imm);
-                }
-                else {
-                    emit_imm64<std::uint64_t>(imm);
-                }
-            }
+        // opcode + register, no ModRM; the immediate is as wide as the register
+        void emit_reg_imm_basic(const std::uint8_t op8, const std::uint8_t op, const grp& dest, const std::integral auto imm) {
+            const int bits = reg_bits(dest);
+            enc.plus_reg(bits == 16, bits == 64, {bits == 8 ? op8 : op}, reg_num(dest), bits == 8 && rex8(dest));
+            emit_imm(imm, bits / 8);
         }
 
-        template <std::integral T>
-        void emit_mem_imm(const opcode& op8, const opcode& op, const mem& dest, const T& imm, const rm_field& rm, const bool is_signed = true, const imm_mode im_m = imm_mode::normal) {
-            if (dest.reg == rip) { // rip relative
+        // the operand size is the width of the mem's base register
+        void emit_mem_imm(const std::uint8_t op8, const std::uint8_t op, const mem& dest, const std::integral auto imm, const int regfield, const imm_mode im_m = imm_mode::normal) {
+            if (dest.reg == rip) {
                 throw std::invalid_argument("Can't move immediate to rip-relative address.");
             }
-            if (NOT_STACK_PTR(dest.reg) && NOT_STACK_BASE_PTR(dest.reg) && dest.mode == mem_mode::reg) {
-                // [reg]
-                check_reg_r2m(op8, op, dest, dest.reg);
-                push_byte(modrm(mod_field::indirect, rebase_register(dest.reg), rm));
-            }
-            else if (IS_STACK_BASE_PTR(dest.reg) && NOT_STACK_PTR(dest.reg) && dest.mode == mem_mode::reg) {
-                // [rbp]
-                check_reg_r2m(op8, op, dest, dest.reg);
-                push_byte(modrm(mod_field::disp8, rebase_register(dest.reg), rm));
-                emit_imm8(0);
-            }
-            else if (NOT_STACK_BASE_PTR(dest.reg) && IS_STACK_PTR(dest.reg) && dest.mode == mem_mode::reg) {
-                // [rsp]
-                check_reg_r2m(op8, op, dest, dest.reg);
-                push_byte(modrm(mod_field::indirect, rm_field::indexed, rm));
-                push_byte(sib(0, kSpecialSIBIndex, rebase_register(dest.reg)));
-            }
-            else if (NOT_STACK_PTR(dest.reg) && dest.mode == mem_mode::disp) {
-                // [reg + disp32] (we are always going to do disp32)
-                check_reg_r2m(op8, op, dest, dest.reg);
-                push_byte(modrm(mod_field::disp32, rebase_register(dest.reg), rm));
-                emit_imm32(dest.disp);
-            }
-            else if (IS_STACK_PTR(dest.reg) && dest.mode == mem_mode::disp) { // [rsp + disp32]
-                check_reg_r2m(op8, op, dest, dest.reg);
-                push_byte(modrm(mod_field::disp32, rm_field::indexed, rm));
-                push_byte(sib(0, kSpecialSIBIndex, rebase_register(dest.reg)));
-                emit_imm32(dest.disp);
-            }
-            else if (dest.mode == mem_mode::scaled_index && dest.second_mode == mem_mode::none) { // [reg + SIB]
-                check_reg_r2m(op8, op, dest, dest.reg);
-                if (IS_STACK_BASE_PTR(dest.reg)) {
-                    push_byte(modrm(mod_field::disp32, rm_field::indexed, rm));
-                    push_byte(sib(dest.scale, dest.index, rebase_register(dest.reg)));
-                    emit_imm32(dest.disp);
-                }
-                else {
-                    push_byte(modrm(mod_field::indirect, rm_field::indexed, rm));
-                    push_byte(sib(dest.scale, dest.index, rebase_register(dest.reg)));
-                }
-            }
-            else if (dest.mode == mem_mode::scaled_index && dest.second_mode == mem_mode::disp) {
-                // [reg + SIB + disp]
-                check_reg_r2m(op8, op, dest, dest.reg);
-                push_byte(modrm(mod_field::disp32, rm_field::indexed, rm));
-                push_byte(sib(dest.scale, dest.index, rebase_register(dest.reg)));
-                emit_imm32(dest.disp);
-            }
-
-            switch (im_m) {
-            case imm_mode::do_8:
-                {
-                    if (is_signed) {
-                        emit_imm8(imm);
-                    }
-                    else {
-                        emit_imm8<std::uint8_t>(imm);
-                    }
-
-                    break;
-                }
-            case imm_mode::do_16:
-                {
-                    if (is_signed) {
-                        emit_imm16(imm);
-                    }
-                    else {
-                        emit_imm16<std::uint16_t>(imm);
-                    }
-
-                    break;
-                }
-            case imm_mode::no_64:
-                {
-                    if (is_signed) {
-                        emit_imm32(imm);
-                    }
-                    else {
-                        emit_imm32<std::uint32_t>(imm);
-                    }
-
-                    break;
-                }
-            case imm_mode::normal:
-                {
-                    if (is_signed) {
-                        emit_imm64(imm);
-                    }
-                    else {
-                        emit_imm64<std::uint64_t>(imm);
-                    }
-
-                    break;
-                }
-            }
+            const int bits = reg_bits(dest.reg);
+            emit_op(bits, op8, op, false, regfield, rm_of(dest, true), bits == 8 && rex8(dest.reg));
+            emit_imm(imm, im_m == imm_mode::do_8 ? 1 : im_m == imm_mode::do_16 ? 2 : im_m == imm_mode::no_64 ? 4 : 8);
         }
 
-        // we don't need 64 bit extensions here for normal rax-rdi
-        void emit_reg(const opcode& op8, const opcode& op, const grp& r) {
-            if (REG_RANGE(r, r8b, r15b) || REG_RANGE(r, al, dil)) {
-                if (REG_RANGE(r, r8b, r15b)) {
-                    push_byte(rex_rb);
-                }
-                else if (REG_RANGE(r, r8b, r15b)) {
-                    push_byte(rex_b);
-                }
+        // push/pop: opcode + register. An extended register gets REX.R and
+        // REX.W along with REX.B, which the CPU ignores here.
+        void emit_reg(const std::uint8_t op, const grp& r) {
+            const int bits = reg_bits(r);
+            if (bits == 16) push_byte(other_prefix::operand_size_override);
+            if (reg_num(r) >= 8) push_byte(bits == 64 ? rex_wrb : rex_rb);
+            push_byte(static_cast<std::uint8_t>(op + (reg_num(r) & 7)));
+        }
 
-                push_byte(static_cast<std::uint8_t>(op8) + static_cast<std::uint8_t>(rebase_register(r)));
+        // An SSE instruction with an optional mandatory prefix: reg is ModRM.reg
+        void emit_simd(const std::uint8_t prefix, const std::uint8_t op, const int reg, const rm_arg& rm, const bool rexw = false) { enc.modrm(prefix, false, rexw, {k2ByteOpcodePrefix, op}, reg, rm); }
+
+        // xmm with memory, in the shortest displacement that fits
+        void emit_simd_mem(const std::uint8_t prefix, const std::uint8_t op, const simd128& xmm, const mem& m) {
+            rm_arg a = rm_of(m);
+            if (!a.rip) {
+                if (m.mode != mem_mode::disp && m.second_mode != mem_mode::disp) a.disp = 0;
+                a.disp_size = -1;
             }
-            else if (REG_RANGE(r, r8w, r15w) || REG_RANGE(r, ax, di)) {
-                push_byte(other_prefix::operand_size_override); // 16-bit operand size
+            emit_simd(prefix, op, static_cast<int>(xmm), a);
+        }
 
-                if (REG_RANGE(r, r8w, r15w)) {
-                    push_byte(rex_rb);
-                }
-                else if (REG_RANGE(r, r8w, r15w)) {
-                    push_byte(rex_b);
-                }
-
-                push_byte(static_cast<std::uint8_t>(op) + static_cast<std::uint8_t>(rebase_register(r)));
-            }
-            else if (REG_RANGE(r, r8d, r15d) || REG_RANGE(r, eax, edi)) {
-                if (REG_RANGE(r, r8d, r15d)) {
-                    push_byte(rex_rb);
-                }
-                else if (REG_RANGE(r, r8d, r15d)) {
-                    push_byte(rex_b);
-                }
-
-                push_byte(static_cast<std::uint8_t>(op) + static_cast<std::uint8_t>(rebase_register(r)));
-            }
-            else if (REG_RANGE(r, r8, r15) || REG_RANGE(r, rax, rdi)) {
-                if (REG_RANGE(r, r8, r15)) {
-                    push_byte(rex_wrb);
-                }
-                else if (REG_RANGE(r, r8, r15)) {
-                    push_byte(rex_wb);
-                }
-
-                push_byte(static_cast<std::uint8_t>(op) + static_cast<std::uint8_t>(rebase_register(r)));
-            }
+        void emit_jump(const std::initializer_list<std::uint8_t> opcode, const std::uint32_t target_address) {
+            push_bytes(opcode);
+            emit_imm(target_address - (static_cast<std::uint32_t>(get_code().size()) + 4), 4);
         }
 
         void emit_short_jump(const std::uint8_t opcode, const std::uint8_t target_address) {
             const std::uint8_t current_address = get_code().size();
-            const std::uint8_t rel8 = target_address - (current_address + 2);
-
             push_byte(opcode);
-            push_byte(rel8);
-        }
-
-        void emit_near_jump(const std::uint8_t opcode, const std::uint32_t target_address) {
-            const std::uint32_t current_address = get_code().size();
-            const std::int32_t rel32 = target_address - (current_address + 6);
-
-            push_bytes({k2ByteOpcodePrefix, opcode});
-            emit_imm32<std::uint32_t>(rel32);
-        }
-
-        void emit_long_jump(const std::uint8_t opcode, const std::uint32_t target_address) {
-            const std::uint32_t current_address = get_code().size();
-            const std::int32_t rel32 = target_address - (current_address + 5);
-
-            push_bytes({opcode});
-            emit_imm32<std::uint32_t>(rel32);
-        }
-
-        void emit_setX_reg8(const opcode_2b& op, REG_ARG) { // remove the t ;)
-            emit_reg_to_reg(static_cast<opcode>(op), static_cast<opcode>(op), _reg, static_cast<grp>(0), true);
-        }
-
-        void emit_setX_mem8(const opcode_2b& op, MEM_ARG) { emit_reg_to_mem(static_cast<opcode>(op), static_cast<opcode>(op), m, static_cast<grp>(0), true); }
-
-        template <typename T, typename T2>
-        static void assert_imm_size(const T2&) {
-            if (sizeof(T2) == sizeof(T)) {
-                throw std::invalid_argument("Immediate value can not be of size (" + std::to_string(sizeof(T)) + " bytes)");
-            }
+            push_byte(static_cast<std::uint8_t>(target_address - (current_address + 2)));
         }
 
         template <typename T>
-        bool imm_fits(std::int64_t imm) {
+        static bool imm_fits(std::int64_t imm) {
             return imm >= (std::numeric_limits<T>::min)() && imm <= (std::numeric_limits<T>::max)();
+        }
+
+        // an immediate this wide does not fit any of these instructions
+        static void no_imm64(const std::integral auto& imm) {
+            if (sizeof(imm) == 8) {
+                throw std::invalid_argument("Immediate value can not be of size (8 bytes)");
+            }
         }
 
     public:
@@ -1003,566 +309,166 @@ namespace occult::x86_64 {
 
         x86_64_writer(bool debug = false) : writer(), debug(debug) {}
 
-        // tbf i should use macros for this, but i can do that another time
-        void emit_add(REG_TO_REG_ARG) { emit_reg_to_reg(opcode::ADD_r8_rm8, opcode::ADD_r16_to_64_rm16_to_64, base, dest); }
+        // ---- add/or/adc/sbb/and/sub/xor/cmp: opcodes n*8 .. n*8+3, immediates 80/81 /n
+#define X86_ALU(name, n)                                                                                                    \
+    void name(REG_TO_REG_ARG) { emit_reg_to_reg(n * 8 + 2, n * 8 + 3, base, dest); }                                         \
+    void name(REG_TO_MEM_ARG) { emit_reg_to_mem(n * 8, n * 8 + 1, dest, base); }                                             \
+    void name(MEM_TO_REG_ARG) { emit_reg_to_mem(n * 8 + 2, n * 8 + 3, base, dest); }                                         \
+    void name(IMM_TO_REG_ARG) {                                                                                             \
+        no_imm64(imm);                                                                                                      \
+        emit_reg_imm(0x80, 0x81, dest, imm, n, imm_mode::no_64);                                                            \
+    }                                                                                                                       \
+    void name(IMM_TO_MEM_ARG) {                                                                                             \
+        no_imm64(imm);                                                                                                      \
+        emit_mem_imm(0x80, 0x81, dest, imm, n, imm_mode::no_64);                                                            \
+    }
+        X86_ALU(emit_add, 0)
+        X86_ALU(emit_or, 1)
+        X86_ALU(emit_adc, 2)
+        X86_ALU(emit_sbb, 3)
+        X86_ALU(emit_and, 4)
+        X86_ALU(emit_sub, 5)
+        X86_ALU(emit_xor, 6)
+        X86_ALU(emit_cmp, 7)
+#undef X86_ALU
 
-        void emit_add(REG_TO_MEM_ARG) { emit_reg_to_mem(opcode::ADD_rm8_r8, opcode::ADD_rm16_to_64_r16_to_64, dest, base); }
+        // ---- rotates and shifts by an immediate: C0/C1 /n ib (sal is shl)
+#define X86_SHIFT(name, n) \
+    void name(IMM_TO_REG_ARG) { emit_reg_imm(0xC0, 0xC1, dest, static_cast<std::uint8_t>(imm), n, imm_mode::do_8); }
+        X86_SHIFT(emit_rol, 0)
+        X86_SHIFT(emit_ror, 1)
+        X86_SHIFT(emit_rcl, 2)
+        X86_SHIFT(emit_rcr, 3)
+        X86_SHIFT(emit_shl, 4)
+        X86_SHIFT(emit_shr, 5)
+        X86_SHIFT(emit_sal, 6)
+        X86_SHIFT(emit_sar, 7)
+#undef X86_SHIFT
 
-        void emit_add(MEM_TO_REG_ARG) {
-            emit_reg_to_mem(opcode::ADD_r8_rm8, opcode::ADD_r16_to_64_rm16_to_64, base, dest);
-            // we can just use the same function apparently...?
-        }
+        // by cl
+        void emit_shl(REG_ARG) { emit_group(0xD2, 0xD3, 4, _reg); }
+        void emit_shr(REG_ARG) { emit_group(0xD2, 0xD3, 5, _reg); }
+        void emit_sar(REG_ARG) { emit_group(0xD2, 0xD3, 7, _reg); }
 
-        void emit_or(REG_TO_REG_ARG) { emit_reg_to_reg(opcode::OR_r8_rm8, opcode::OR_r16_to_64_rm16_to_64, base, dest); }
-
-        void emit_or(REG_TO_MEM_ARG) { emit_reg_to_mem(opcode::OR_rm8_r8, opcode::OR_rm16_to_64_r16_to_64, dest, base); }
-
-        void emit_or(MEM_TO_REG_ARG) { emit_reg_to_mem(opcode::OR_r8_rm8, opcode::OR_r16_to_64_rm16_to_64, base, dest); }
-
-        void emit_adc(REG_TO_REG_ARG) { emit_reg_to_reg(opcode::ADC_r8_rm8, opcode::ADC_r16_to_64_rm16_to_64, base, dest); }
-
-        void emit_adc(REG_TO_MEM_ARG) { emit_reg_to_mem(opcode::ADC_rm8_r8, opcode::ADC_rm16_to_64_r16_to_64, dest, base); }
-
-        void emit_adc(MEM_TO_REG_ARG) { emit_reg_to_mem(opcode::ADC_r8_rm8, opcode::ADC_r16_to_64_rm16_to_64, base, dest); }
-
-        void emit_sbb(REG_TO_REG_ARG) { emit_reg_to_reg(opcode::SBB_r8_rm8, opcode::SBB_r16_to_64_rm16_to_64, base, dest); }
-
-        void emit_sbb(REG_TO_MEM_ARG) { emit_reg_to_mem(opcode::SBB_rm8_r8, opcode::SBB_rm16_to_64_r16_to_64, dest, base); }
-
-        void emit_sbb(MEM_TO_REG_ARG) { emit_reg_to_mem(opcode::SBB_r8_rm8, opcode::SBB_r16_to_64_rm16_to_64, base, dest); }
-
-        void emit_and(REG_TO_REG_ARG) { emit_reg_to_reg(opcode::AND_r8_rm8, opcode::AND_r16_to_64_rm16_to_64, base, dest); }
-
-        void emit_and(REG_TO_MEM_ARG) { emit_reg_to_mem(opcode::AND_rm8_r8, opcode::AND_rm16_to_64_r16_to_64, dest, base); }
-
-        void emit_and(MEM_TO_REG_ARG) {
-            emit_reg_to_mem(opcode::AND_r8_rm8, opcode::AND_r16_to_64_rm16_to_64, base, dest);
-            // we can just use the same function apparently...?
-        }
-
-        void emit_sub(REG_TO_REG_ARG) { emit_reg_to_reg(opcode::SUB_r8_rm8, opcode::SUB_r16_to_64_rm16_to_64, base, dest); }
-
-        void emit_sub(REG_TO_MEM_ARG) { emit_reg_to_mem(opcode::SUB_rm8_r8, opcode::SUB_rm16_to_64_r16_to_64, dest, base); }
-
-        void emit_sub(MEM_TO_REG_ARG) {
-            emit_reg_to_mem(opcode::SUB_r8_rm8, opcode::SUB_r16_to_64_rm16_to_64, base, dest);
-            // we can just use the same function apparently...?
-        }
-
-        void emit_xor(REG_TO_REG_ARG) { emit_reg_to_reg(opcode::XOR_r8_rm8, opcode::XOR_r16_to_64_rm16_to_64, base, dest); }
-
-        void emit_xor(REG_TO_MEM_ARG) { emit_reg_to_mem(opcode::XOR_rm8_r8, opcode::XOR_rm16_to_64_r16_to_64, dest, base); }
-
-        void emit_xor(MEM_TO_REG_ARG) {
-            emit_reg_to_mem(opcode::XOR_r8_rm8, opcode::XOR_r16_to_64_rm16_to_64, base, dest);
-            // we can just use the same function apparently...?
-        }
-
-        void emit_cmp(REG_TO_REG_ARG) { emit_reg_to_reg(opcode::CMP_r8_rm8, opcode::CMP_r16_to_64_rm16_to_64, base, dest); }
-
-        void emit_cmp(REG_TO_MEM_ARG) { emit_reg_to_mem(opcode::CMP_rm8_r8, opcode::CMP_rm16_to_64_r16_to_64, dest, base); }
-
-        void emit_cmp(MEM_TO_REG_ARG) {
-            emit_reg_to_mem(opcode::CMP_r8_rm8, opcode::CMP_r16_to_64_rm16_to_64, base, dest);
-            // we can just use the same function apparently...?
-        }
-
-        void emit_push(REG_ARG) { emit_reg(opcode::PUSH_r64_or_16, opcode::PUSH_r64_or_16, _reg); }
-
-        void emit_pop(REG_ARG) { emit_reg(opcode::POP_r64_or_16, opcode::POP_r64_or_16, _reg); }
+        // ---- one operand, picked by a digit: F6/F7, FE/FF, 8F
+#define X86_GROUP(name, op8, op, n)                        \
+    void name(REG_ARG) { emit_group(op8, op, n, _reg); }   \
+    void name(MEM_ARG) { emit_group(op8, op, n, m); }
+        X86_GROUP(emit_not, 0xF6, 0xF7, 2)
+        X86_GROUP(emit_neg, 0xF6, 0xF7, 3)
+        X86_GROUP(emit_mul, 0xF6, 0xF7, 4)
+        X86_GROUP(emit_imul, 0xF6, 0xF7, 5)
+        X86_GROUP(emit_div, 0xF6, 0xF7, 6)
+        X86_GROUP(emit_idiv, 0xF6, 0xF7, 7)
+        X86_GROUP(emit_inc, 0xFE, 0xFF, 0)
+        X86_GROUP(emit_dec, 0xFE, 0xFF, 1)
+        X86_GROUP(emit_call, 0xFF, 0xFF, 2)
+        X86_GROUP(emit_jmp, 0xFF, 0xFF, 4)
+#undef X86_GROUP
+        void emit_push(MEM_ARG) { emit_group(0xFF, 0xFF, 6, m); }
+        void emit_pop(MEM_ARG) { emit_group(0x8F, 0x8F, 0, m); }
+        void emit_push(REG_ARG) { emit_reg(opcode::PUSH_r64_or_16, _reg); }
+        void emit_pop(REG_ARG) { emit_reg(opcode::POP_r64_or_16, _reg); }
 
         void emit_push(SIGNED_IMM_ARG) {
-            assert_imm_size<std::int64_t>(imm);
-
+            no_imm64(imm);
             if (imm_fits<std::int8_t>(imm)) {
                 push_byte(opcode::PUSH_imm8);
-                emit_imm8(imm);
+                emit_imm(imm, 1);
             }
             else if (imm_fits<std::int16_t>(imm)) {
-                push_byte(other_prefix::operand_size_override);
-                push_byte(opcode::PUSH_imm16_or_32);
-                emit_imm16(imm);
+                push_bytes({other_prefix::operand_size_override, opcode::PUSH_imm16_or_32});
+                emit_imm(imm, 2);
             }
             else {
                 push_byte(opcode::PUSH_imm16_or_32);
-                emit_imm32(imm);
+                emit_imm(imm, 4);
             }
         }
 
         void emit_push(UNSIGNED_IMM_ARG) {
-            assert_imm_size<std::uint64_t>(imm);
-
+            no_imm64(imm);
             if (imm_fits<std::uint8_t>(imm)) {
                 push_byte(opcode::PUSH_imm8);
-                emit_imm8(imm);
+                emit_imm(imm, 1);
             }
             else if (imm_fits<std::uint16_t>(imm)) {
-                push_byte(other_prefix::operand_size_override);
-                push_byte(opcode::PUSH_imm16_or_32);
-                emit_imm16(imm);
+                push_bytes({other_prefix::operand_size_override, opcode::PUSH_imm16_or_32});
+                emit_imm(imm, 2);
             }
             else {
                 push_byte(opcode::PUSH_imm16_or_32);
-                emit_imm32(imm);
+                emit_imm(imm, 4);
             }
         }
 
-        // imul r64, r/m64, imm (register form): 48+R+B 6B /r ib | 69 /r id
-        void emit_imul_r64_imm(const grp& dest, const grp& base, const std::int64_t imm) {
-            const auto full = [](grp g) -> std::uint8_t {
-                const auto v = static_cast<std::uint8_t>(g);
-                if (v >= static_cast<std::uint8_t>(r8) && v <= static_cast<std::uint8_t>(r15)) return 8 + (v - static_cast<std::uint8_t>(r8));
-                return v & 7;
-            };
-            const std::uint8_t d = full(dest), b = full(base);
-            push_byte(static_cast<std::uint8_t>(0x48 | (d >= 8 ? rex_bits::r : 0) | (b >= 8 ? rex_bits::b : 0)));
-            const bool is_8 = imm >= -128 && imm <= 127;
-            push_byte(is_8 ? 0x6B : 0x69);
-            push_byte(static_cast<std::uint8_t>(0xC0 | ((d & 7) << 3) | (b & 7)));
-            if (is_8) emit_imm8(static_cast<std::int8_t>(imm));
-            else emit_imm32(static_cast<std::int32_t>(imm));
-        }
-
-        void emit_imul(const IsGrp auto& dest, const IsGrp auto& base, const IsSignedImm auto& imm) {
-            assert_imm_size<std::int64_t>(imm);
-            emit_imul_r64_imm(dest, base, static_cast<std::int64_t>(imm));
-        }
-
-        void emit_imul(const IsGrp auto& dest, const IsMem auto& base, const IsSignedImm auto& imm) {
-            assert_imm_size<std::int64_t>(imm);
-            emit_mem_imm(opcode::IMUL_r16_to_64_rm16_to_64_imm8, opcode::IMUL_r16_to_64_rm16_to_64_imm16_to_32, base, imm, static_cast<rm_field>(dest), true, imm_mode::no_64);
-        }
-
-        void emit_imul(const IsGrp auto& dest, const IsGrp auto& base, const IsUnsignedImm auto& imm) {
-            assert_imm_size<std::uint64_t>(imm);
-            emit_imul_r64_imm(dest, base, static_cast<std::int64_t>(imm));
-        }
-
-        void emit_imul(const IsGrp auto& dest, const IsMem auto& base, const IsUnsignedImm auto& imm) {
-            assert_imm_size<std::uint64_t>(imm);
-            emit_mem_imm(opcode::IMUL_r16_to_64_rm16_to_64_imm8, opcode::IMUL_r16_to_64_rm16_to_64_imm16_to_32, base, imm, static_cast<rm_field>(dest), false, imm_mode::no_64);
-        }
-
-        void emit_jo_short(REL8_ARG) { emit_short_jump(opcode::JO_rel8, target_address); }
-
-        void emit_jno_short(REL8_ARG) { emit_short_jump(opcode::JNO_rel8, target_address); }
-
-        void emit_jb_short(REL8_ARG) { emit_short_jump(opcode::JB_rel8, target_address); }
-
-        void emit_jnb_short(REL8_ARG) { emit_short_jump(opcode::JNB_rel8, target_address); }
-
-        void emit_jz_short(REL8_ARG) { emit_short_jump(opcode::JZ_rel8, target_address); }
-
-        void emit_jnz_short(REL8_ARG) { emit_short_jump(opcode::JNZ_rel8, target_address); }
-
-        void emit_jbe_short(REL8_ARG) { emit_short_jump(opcode::JBE_rel8, target_address); }
-
-        void emit_jnbe_short(REL8_ARG) { emit_short_jump(opcode::JNBE_rel8, target_address); }
-
-        void emit_js_short(REL8_ARG) { emit_short_jump(opcode::JS_rel8, target_address); }
-
-        void emit_jns_short(REL8_ARG) { emit_short_jump(opcode::JNS_rel8, target_address); }
-
-        void emit_jp_short(REL8_ARG) { emit_short_jump(opcode::JP_rel8, target_address); }
-
-        void emit_jnp_short(REL8_ARG) { emit_short_jump(opcode::JNP_rel8, target_address); }
-
-        void emit_jl_short(REL8_ARG) { emit_short_jump(opcode::JL_rel8, target_address); }
-
-        void emit_jnl_short(REL8_ARG) { emit_short_jump(opcode::JNL_rel8, target_address); }
-
-        void emit_jle_short(REL8_ARG) { emit_short_jump(opcode::JLE_rel8, target_address); }
-
-        void emit_jnle_short(REL8_ARG) { emit_short_jump(opcode::JNLE_rel8, target_address); }
-
-        void emit_add(SIGNED_IMM_TO_REG_ARG) {
-            // for these, the number in rm_field is the operation, 0 (add), 1 (or) etc.
-            assert_imm_size<std::int64_t>(imm);
-            emit_reg_imm(opcode::ADD_rm8_imm8, opcode::ADD_rm8_to_64_imm16_or_32, dest, imm, static_cast<rm_field>(0), true, imm_mode::no_64);
-        }
-
-        void emit_add(UNSIGNED_IMM_TO_REG_ARG) {
-            assert_imm_size<std::uint64_t>(imm);
-            emit_reg_imm(opcode::ADD_rm8_imm8, opcode::ADD_rm8_to_64_imm16_or_32, dest, imm, static_cast<rm_field>(0), false, imm_mode::no_64);
-        }
-
-        void emit_add(SIGNED_IMM_TO_MEM_ARG) {
-            assert_imm_size<std::int64_t>(imm);
-            emit_mem_imm(opcode::ADD_rm8_imm8, opcode::ADD_rm8_to_64_imm16_or_32, dest, imm, static_cast<rm_field>(0), true, imm_mode::no_64);
-        }
-
-        void emit_add(UNSIGNED_IMM_TO_MEM_ARG) {
-            assert_imm_size<std::uint64_t>(imm);
-            emit_mem_imm(opcode::ADD_rm8_imm8, opcode::ADD_rm8_to_64_imm16_or_32, dest, imm, static_cast<rm_field>(0), false, imm_mode::no_64);
-        }
-
-        void emit_or(SIGNED_IMM_TO_REG_ARG) {
-            assert_imm_size<std::int64_t>(imm);
-            emit_reg_imm(opcode::OR_rm8_imm8, opcode::OR_rm8_to_64_imm16_or_32, dest, imm, static_cast<rm_field>(1), true, imm_mode::no_64);
-        }
-
-        void emit_or(UNSIGNED_IMM_TO_REG_ARG) {
-            assert_imm_size<std::uint64_t>(imm);
-            emit_reg_imm(opcode::OR_rm8_imm8, opcode::OR_rm8_to_64_imm16_or_32, dest, imm, static_cast<rm_field>(1), false, imm_mode::no_64);
-        }
-
-        void emit_or(SIGNED_IMM_TO_MEM_ARG) {
-            assert_imm_size<std::int64_t>(imm);
-            emit_mem_imm(opcode::OR_rm8_imm8, opcode::OR_rm8_to_64_imm16_or_32, dest, imm, static_cast<rm_field>(1), true, imm_mode::no_64);
-        }
-
-        void emit_or(UNSIGNED_IMM_TO_MEM_ARG) {
-            assert_imm_size<std::uint64_t>(imm);
-            emit_mem_imm(opcode::OR_rm8_imm8, opcode::OR_rm8_to_64_imm16_or_32, dest, imm, static_cast<rm_field>(1), false, imm_mode::no_64);
-        }
-
-        void emit_adc(SIGNED_IMM_TO_REG_ARG) {
-            assert_imm_size<std::int64_t>(imm);
-            emit_reg_imm(opcode::OR_rm8_imm8, opcode::OR_rm8_to_64_imm16_or_32, dest, imm, static_cast<rm_field>(2), true, imm_mode::no_64);
-        }
-
-        void emit_adc(UNSIGNED_IMM_TO_REG_ARG) {
-            assert_imm_size<std::uint64_t>(imm);
-            emit_reg_imm(opcode::OR_rm8_imm8, opcode::OR_rm8_to_64_imm16_or_32, dest, imm, static_cast<rm_field>(2), false, imm_mode::no_64);
-        }
-
-        void emit_adc(SIGNED_IMM_TO_MEM_ARG) {
-            assert_imm_size<std::int64_t>(imm);
-            emit_mem_imm(opcode::OR_rm8_imm8, opcode::OR_rm8_to_64_imm16_or_32, dest, imm, static_cast<rm_field>(2), true, imm_mode::no_64);
-        }
-
-        void emit_adc(UNSIGNED_IMM_TO_MEM_ARG) {
-            assert_imm_size<std::uint64_t>(imm);
-            emit_mem_imm(opcode::OR_rm8_imm8, opcode::OR_rm8_to_64_imm16_or_32, dest, imm, static_cast<rm_field>(2), false, imm_mode::no_64);
-        }
-
-        void emit_sbb(SIGNED_IMM_TO_REG_ARG) {
-            assert_imm_size<std::int64_t>(imm);
-            emit_reg_imm(opcode::OR_rm8_imm8, opcode::OR_rm8_to_64_imm16_or_32, dest, imm, static_cast<rm_field>(3), true, imm_mode::no_64);
-        }
-
-        void emit_sbb(UNSIGNED_IMM_TO_REG_ARG) {
-            assert_imm_size<std::uint64_t>(imm);
-            emit_reg_imm(opcode::OR_rm8_imm8, opcode::OR_rm8_to_64_imm16_or_32, dest, imm, static_cast<rm_field>(3), false, imm_mode::no_64);
-        }
-
-        void emit_sbb(SIGNED_IMM_TO_MEM_ARG) {
-            assert_imm_size<std::int64_t>(imm);
-            emit_mem_imm(opcode::OR_rm8_imm8, opcode::OR_rm8_to_64_imm16_or_32, dest, imm, static_cast<rm_field>(3), true, imm_mode::no_64);
-        }
-
-        void emit_sbb(UNSIGNED_IMM_TO_MEM_ARG) {
-            assert_imm_size<std::uint64_t>(imm);
-            emit_mem_imm(opcode::OR_rm8_imm8, opcode::OR_rm8_to_64_imm16_or_32, dest, imm, static_cast<rm_field>(3), false, imm_mode::no_64);
-        }
-
-        void emit_and(SIGNED_IMM_TO_REG_ARG) {
-            assert_imm_size<std::int64_t>(imm);
-            emit_reg_imm(opcode::OR_rm8_imm8, opcode::OR_rm8_to_64_imm16_or_32, dest, imm, static_cast<rm_field>(4), true, imm_mode::no_64);
-        }
-
-        void emit_and(UNSIGNED_IMM_TO_REG_ARG) {
-            assert_imm_size<std::uint64_t>(imm);
-            emit_reg_imm(opcode::OR_rm8_imm8, opcode::OR_rm8_to_64_imm16_or_32, dest, imm, static_cast<rm_field>(4), false, imm_mode::no_64);
-        }
-
-        void emit_and(SIGNED_IMM_TO_MEM_ARG) {
-            assert_imm_size<std::int64_t>(imm);
-            emit_mem_imm(opcode::OR_rm8_imm8, opcode::OR_rm8_to_64_imm16_or_32, dest, imm, static_cast<rm_field>(4), true, imm_mode::no_64);
-        }
-
-        void emit_and(UNSIGNED_IMM_TO_MEM_ARG) {
-            assert_imm_size<std::uint64_t>(imm);
-            emit_mem_imm(opcode::OR_rm8_imm8, opcode::OR_rm8_to_64_imm16_or_32, dest, imm, static_cast<rm_field>(4), false, imm_mode::no_64);
-        }
-
-        void emit_sub(SIGNED_IMM_TO_REG_ARG) {
-            assert_imm_size<std::int64_t>(imm);
-            emit_reg_imm(opcode::OR_rm8_imm8, opcode::OR_rm8_to_64_imm16_or_32, dest, imm, static_cast<rm_field>(5), true, imm_mode::no_64);
-        }
-
-        void emit_sub(UNSIGNED_IMM_TO_REG_ARG) {
-            assert_imm_size<std::uint64_t>(imm);
-            emit_reg_imm(opcode::OR_rm8_imm8, opcode::OR_rm8_to_64_imm16_or_32, dest, imm, static_cast<rm_field>(5), false, imm_mode::no_64);
-        }
-
-        void emit_sub(SIGNED_IMM_TO_MEM_ARG) {
-            assert_imm_size<std::int64_t>(imm);
-            emit_mem_imm(opcode::OR_rm8_imm8, opcode::OR_rm8_to_64_imm16_or_32, dest, imm, static_cast<rm_field>(5), true, imm_mode::no_64);
-        }
-
-        void emit_sub(UNSIGNED_IMM_TO_MEM_ARG) {
-            assert_imm_size<std::uint64_t>(imm);
-            emit_mem_imm(opcode::OR_rm8_imm8, opcode::OR_rm8_to_64_imm16_or_32, dest, imm, static_cast<rm_field>(5), false, imm_mode::no_64);
-        }
-
-        void emit_xor(SIGNED_IMM_TO_REG_ARG) {
-            assert_imm_size<std::int64_t>(imm);
-            emit_reg_imm(opcode::OR_rm8_imm8, opcode::OR_rm8_to_64_imm16_or_32, dest, imm, static_cast<rm_field>(6), true, imm_mode::no_64);
-        }
-
-        void emit_xor(UNSIGNED_IMM_TO_REG_ARG) {
-            assert_imm_size<std::uint64_t>(imm);
-            emit_reg_imm(opcode::OR_rm8_imm8, opcode::OR_rm8_to_64_imm16_or_32, dest, imm, static_cast<rm_field>(6), false, imm_mode::no_64);
-        }
-
-        void emit_xor(SIGNED_IMM_TO_MEM_ARG) {
-            assert_imm_size<std::int64_t>(imm);
-            emit_mem_imm(opcode::OR_rm8_imm8, opcode::OR_rm8_to_64_imm16_or_32, dest, imm, static_cast<rm_field>(6), true, imm_mode::no_64);
-        }
-
-        void emit_xor(UNSIGNED_IMM_TO_MEM_ARG) {
-            assert_imm_size<std::uint64_t>(imm);
-            emit_mem_imm(opcode::OR_rm8_imm8, opcode::OR_rm8_to_64_imm16_or_32, dest, imm, static_cast<rm_field>(6), false, imm_mode::no_64);
-        }
-
-        void emit_cmp(SIGNED_IMM_TO_REG_ARG) {
-            assert_imm_size<std::int64_t>(imm);
-            emit_reg_imm(opcode::OR_rm8_imm8, opcode::OR_rm8_to_64_imm16_or_32, dest, imm, static_cast<rm_field>(7), true, imm_mode::no_64);
-        }
-
-        void emit_cmp(UNSIGNED_IMM_TO_REG_ARG) {
-            assert_imm_size<std::uint64_t>(imm);
-            emit_reg_imm(opcode::OR_rm8_imm8, opcode::OR_rm8_to_64_imm16_or_32, dest, imm, static_cast<rm_field>(7), false, imm_mode::no_64);
-        }
-
-        void emit_cmp(SIGNED_IMM_TO_MEM_ARG) {
-            assert_imm_size<std::int64_t>(imm);
-            emit_mem_imm(opcode::OR_rm8_imm8, opcode::OR_rm8_to_64_imm16_or_32, dest, imm, static_cast<rm_field>(7), true, imm_mode::no_64);
-        }
-
-        void emit_cmp(UNSIGNED_IMM_TO_MEM_ARG) {
-            assert_imm_size<std::uint64_t>(imm);
-            emit_mem_imm(opcode::OR_rm8_imm8, opcode::OR_rm8_to_64_imm16_or_32, dest, imm, static_cast<rm_field>(7), false, imm_mode::no_64);
-        }
-
-        void emit_test(REG_TO_REG_ARG) { emit_reg_to_reg(opcode::TEST_rm8_imm8, opcode::TEST_rm16_to_64_r16_to_64, dest, base); }
-
-        void emit_test(REG_TO_MEM_ARG) { emit_reg_to_mem(opcode::TEST_rm8_imm8, opcode::TEST_rm16_to_64_r16_to_64, dest, base); }
-
-        void emit_xchg(REG_TO_REG_ARG) { emit_reg_to_reg(opcode::XCHG_r8_rm8, opcode::XCHG_r16_to_64_rm16_to_64, dest, base); }
-
-        void emit_xchg(MEM_TO_REG_ARG) {
-            emit_reg_to_mem(opcode::XCHG_r8_rm8, opcode::XCHG_r16_to_64_rm16_to_64, base,
-                            dest); // opposite still
-        }
-
-        void emit_mov(REG_TO_REG_ARG) { emit_reg_to_reg(opcode::MOV_rm8_r8, opcode::MOV_rm16_to_64_r16_to_64, dest, base); }
-
-        void emit_mov(REG_TO_MEM_ARG) { emit_reg_to_mem(opcode::MOV_rm8_r8, opcode::MOV_rm16_to_64_r16_to_64, dest, base); }
-
-        void emit_mov(MEM_TO_REG_ARG) { emit_reg_to_mem(opcode::MOV_r8_rm8, opcode::MOV_r16_to_64_rm16_to_64, base, dest); }
-
-        void emit_lea(MEM_TO_REG_ARG) { emit_reg_to_mem(opcode::LEA_r16_to_64_mem, opcode::LEA_r16_to_64_mem, base, dest); }
-
-        void emit_pop(MEM_ARG) { emit_reg_to_mem(opcode::POP_rm16_to_64, opcode::POP_rm16_to_64, m, static_cast<grp>(0)); }
-
-        void emit_nop() { push_byte(opcode::NOP); }
-
-        void emit_mov(SIGNED_IMM_TO_REG_ARG) { emit_reg_imm_basic(opcode::MOV_r8_imm8, opcode::MOV_r16_to_64_imm16_to_64, dest, imm); }
-
-        void emit_mov(UNSIGNED_IMM_TO_REG_ARG) { emit_reg_imm_basic(opcode::MOV_r8_imm8, opcode::MOV_r16_to_64_imm16_to_64, dest, imm, false); }
-
-        void emit_rol(SIGNED_IMM_TO_REG_ARG) { // no check for size here, just goes to
-                                               // imm8 static cast
-            emit_reg_imm(opcode::ROL_rm8_imm8, opcode::ROL_rm16_to_64_imm8, dest, static_cast<std::int8_t>(imm), static_cast<rm_field>(0), true, imm_mode::do_8);
-        }
-
-        void emit_rol(UNSIGNED_IMM_TO_REG_ARG) { emit_reg_imm(opcode::ROL_rm8_imm8, opcode::ROL_rm16_to_64_imm8, dest, static_cast<std::uint8_t>(imm), static_cast<rm_field>(0), false, imm_mode::do_8); }
-
-        void emit_ror(SIGNED_IMM_TO_REG_ARG) { emit_reg_imm(opcode::ROL_rm8_imm8, opcode::ROL_rm16_to_64_imm8, dest, static_cast<std::int8_t>(imm), static_cast<rm_field>(1), true, imm_mode::do_8); }
-
-        void emit_ror(UNSIGNED_IMM_TO_REG_ARG) { emit_reg_imm(opcode::ROL_rm8_imm8, opcode::ROL_rm16_to_64_imm8, dest, static_cast<std::uint8_t>(imm), static_cast<rm_field>(1), false, imm_mode::do_8); }
-
-        void emit_rcl(SIGNED_IMM_TO_REG_ARG) { emit_reg_imm(opcode::ROL_rm8_imm8, opcode::ROL_rm16_to_64_imm8, dest, static_cast<std::int8_t>(imm), static_cast<rm_field>(2), true, imm_mode::do_8); }
-
-        void emit_rcl(UNSIGNED_IMM_TO_REG_ARG) { emit_reg_imm(opcode::ROL_rm8_imm8, opcode::ROL_rm16_to_64_imm8, dest, static_cast<std::uint8_t>(imm), static_cast<rm_field>(2), false, imm_mode::do_8); }
-
-        void emit_rcr(SIGNED_IMM_TO_REG_ARG) { emit_reg_imm(opcode::ROL_rm8_imm8, opcode::ROL_rm16_to_64_imm8, dest, static_cast<std::int8_t>(imm), static_cast<rm_field>(3), true, imm_mode::do_8); }
-
-        void emit_rcr(UNSIGNED_IMM_TO_REG_ARG) { emit_reg_imm(opcode::ROL_rm8_imm8, opcode::ROL_rm16_to_64_imm8, dest, static_cast<std::uint8_t>(imm), static_cast<rm_field>(3), false, imm_mode::do_8); }
-
-        /* do note that SAL and SHL are the SAME logical operation */
-        void emit_shl(SIGNED_IMM_TO_REG_ARG) { emit_reg_imm(opcode::ROL_rm8_imm8, opcode::ROL_rm16_to_64_imm8, dest, static_cast<std::int8_t>(imm), static_cast<rm_field>(4), true, imm_mode::do_8); }
-
-        /* do note that SAL and SHL are the SAME logical operation */
-        void emit_shl(UNSIGNED_IMM_TO_REG_ARG) { emit_reg_imm(opcode::ROL_rm8_imm8, opcode::ROL_rm16_to_64_imm8, dest, static_cast<std::uint8_t>(imm), static_cast<rm_field>(4), false, imm_mode::do_8); }
-
-        void emit_shr(SIGNED_IMM_TO_REG_ARG) { emit_reg_imm(opcode::ROL_rm8_imm8, opcode::ROL_rm16_to_64_imm8, dest, static_cast<std::int8_t>(imm), static_cast<rm_field>(5), true, imm_mode::do_8); }
-
-        void emit_shr(UNSIGNED_IMM_TO_REG_ARG) { emit_reg_imm(opcode::ROL_rm8_imm8, opcode::ROL_rm16_to_64_imm8, dest, static_cast<std::uint8_t>(imm), static_cast<rm_field>(5), false, imm_mode::do_8); }
-
-        /* do note that SAL and SHL are the SAME logical operation */
-        void emit_sal(SIGNED_IMM_TO_REG_ARG) { emit_reg_imm(opcode::ROL_rm8_imm8, opcode::ROL_rm16_to_64_imm8, dest, static_cast<std::int8_t>(imm), static_cast<rm_field>(6), true, imm_mode::do_8); }
-
-        /* do note that SAL and SHL are the SAME logical operation */
-        void emit_sal(UNSIGNED_IMM_TO_REG_ARG) { emit_reg_imm(opcode::ROL_rm8_imm8, opcode::ROL_rm16_to_64_imm8, dest, static_cast<std::uint8_t>(imm), static_cast<rm_field>(6), false, imm_mode::do_8); }
-
-        void emit_sar(SIGNED_IMM_TO_REG_ARG) { emit_reg_imm(opcode::ROL_rm8_imm8, opcode::ROL_rm16_to_64_imm8, dest, static_cast<std::int8_t>(imm), static_cast<rm_field>(7), true, imm_mode::do_8); }
-
-        void emit_sar(UNSIGNED_IMM_TO_REG_ARG) { emit_reg_imm(opcode::ROL_rm8_imm8, opcode::ROL_rm16_to_64_imm8, dest, static_cast<std::uint8_t>(imm), static_cast<rm_field>(7), false, imm_mode::do_8); }
-
-        /* return near */
-        void emit_retn() { push_byte(opcode::RETN); }
-
-        inline void emit_ret() { emit_retn(); }
-
-        /* return far */
-        void emit_retf() { push_byte(opcode::RETF); }
-
-        void emit_mov(SIGNED_IMM_TO_MEM_ARG) {
-            assert_imm_size<std::int64_t>(imm);
-
-            if (REG_RANGE(dest.reg, al, dil) || REG_RANGE(dest.reg, r8b, r15b)) {
-                emit_mem_imm(opcode::MOV_rm8_imm8, opcode::MOV_rm16_to_64_imm16_or_32, dest, imm, static_cast<rm_field>(0), true, imm_mode::do_8);
-            }
-            else if (REG_RANGE(dest.reg, ax, di) || REG_RANGE(dest.reg, r8w, r15w)) {
-                emit_mem_imm(opcode::MOV_rm8_imm8, opcode::MOV_rm16_to_64_imm16_or_32, dest, imm, static_cast<rm_field>(0), true, imm_mode::do_16);
-            }
-            else {
-                emit_mem_imm(opcode::MOV_rm8_imm8, opcode::MOV_rm16_to_64_imm16_or_32, dest, imm, static_cast<rm_field>(0), true, imm_mode::no_64);
-            }
-        }
-
-        void emit_mov(UNSIGNED_IMM_TO_MEM_ARG) {
-            assert_imm_size<std::uint64_t>(imm);
-
-            if (REG_RANGE(dest.reg, al, dil) || REG_RANGE(dest.reg, r8b, r15b)) {
-                emit_mem_imm(opcode::MOV_rm8_imm8, opcode::MOV_rm16_to_64_imm16_or_32, dest, imm, static_cast<rm_field>(0), false, imm_mode::do_8);
-            }
-            else if (REG_RANGE(dest.reg, ax, di) || REG_RANGE(dest.reg, r8w, r15w)) {
-                emit_mem_imm(opcode::MOV_rm8_imm8, opcode::MOV_rm16_to_64_imm16_or_32, dest, imm, static_cast<rm_field>(0), false, imm_mode::do_16);
-            }
-            else {
-                emit_mem_imm(opcode::MOV_rm8_imm8, opcode::MOV_rm16_to_64_imm16_or_32, dest, imm, static_cast<rm_field>(0), false, imm_mode::no_64);
-            }
-        }
-
-        void emit_test(SIGNED_IMM_TO_REG_ARG) { // i think the rm_field could also be 0 for TEST
-            assert_imm_size<std::int64_t>(imm);
-            emit_reg_imm(opcode::TEST_rm8_imm8, opcode::TEST_rm16_to_64_imm16_or_32, dest, imm, static_cast<rm_field>(1), true, imm_mode::no_64);
-        }
-
-        void emit_test(UNSIGNED_IMM_TO_REG_ARG) {
-            assert_imm_size<std::uint64_t>(imm);
-            emit_reg_imm(opcode::TEST_rm8_imm8, opcode::TEST_rm16_to_64_imm16_or_32, dest, imm, static_cast<rm_field>(1), false, imm_mode::no_64);
-        }
-
-        void emit_test(SIGNED_IMM_TO_MEM_ARG) {
-            assert_imm_size<std::int64_t>(imm);
-            emit_mem_imm(opcode::TEST_rm8_imm8, opcode::TEST_rm16_to_64_imm16_or_32, dest, imm, static_cast<rm_field>(1), true, imm_mode::no_64);
-        }
-
-        void emit_test(UNSIGNED_IMM_TO_MEM_ARG) {
-            assert_imm_size<std::uint64_t>(imm);
-            emit_mem_imm(opcode::TEST_rm8_imm8, opcode::TEST_rm16_to_64_imm16_or_32, dest, imm, static_cast<rm_field>(1), false, imm_mode::no_64);
-        }
-
-        void emit_not(REG_ARG) {
-            emit_reg_to_reg(opcode::NOT_rm8, opcode::NOT_rm16_to_64, _reg, static_cast<grp>(2));
-            // 2 is which operation
-        }
-
-        void emit_not(MEM_ARG) { emit_reg_to_mem(opcode::NOT_rm8, opcode::NOT_rm16_to_64, m, static_cast<grp>(2)); }
-
-        void emit_neg(REG_ARG) {
-            emit_reg_to_reg(opcode::NOT_rm8, opcode::NOT_rm16_to_64, _reg, static_cast<grp>(3));
-            // 2 is which operation
-        }
-
-        void emit_neg(MEM_ARG) { emit_reg_to_mem(opcode::NOT_rm8, opcode::NOT_rm16_to_64, m, static_cast<grp>(3)); }
-
-        void emit_mul(REG_ARG) { emit_reg_to_reg(opcode::MUL_AX_AL_rm8, opcode::MUL_rDX_rAX_rm16_to_64, _reg, static_cast<grp>(4)); }
-
-        void emit_mul(MEM_ARG) { emit_reg_to_mem(opcode::MUL_AX_AL_rm8, opcode::MUL_rDX_rAX_rm16_to_64, m, static_cast<grp>(4)); }
-
-        void emit_imul(REG_ARG) { emit_reg_to_reg(opcode::MUL_AX_AL_rm8, opcode::MUL_rDX_rAX_rm16_to_64, _reg, static_cast<grp>(5)); }
-
-        void emit_imul(MEM_ARG) { emit_reg_to_mem(opcode::MUL_AX_AL_rm8, opcode::MUL_rDX_rAX_rm16_to_64, m, static_cast<grp>(5)); }
-
-        void emit_div(REG_ARG) { emit_reg_to_reg(opcode::MUL_AX_AL_rm8, opcode::MUL_rDX_rAX_rm16_to_64, _reg, static_cast<grp>(6)); }
-
-        void emit_div(MEM_ARG) { emit_reg_to_mem(opcode::MUL_AX_AL_rm8, opcode::MUL_rDX_rAX_rm16_to_64, m, static_cast<grp>(6)); }
-
-        void emit_idiv(REG_ARG) { emit_reg_to_reg(opcode::MUL_AX_AL_rm8, opcode::MUL_rDX_rAX_rm16_to_64, _reg, static_cast<grp>(7)); }
-
-        void emit_idiv(MEM_ARG) { emit_reg_to_mem(opcode::MUL_AX_AL_rm8, opcode::MUL_rDX_rAX_rm16_to_64, m, static_cast<grp>(7)); }
-
-        // CQO: sign-extend RAX into RDX:RAX (REX.W + 0x99)
-        void emit_cqo() {
-            push_byte(static_cast<std::uint8_t>(rex_w));
-            push_byte(static_cast<std::uint8_t>(opcode::CWD));
-        }
-
-        void emit_xorps(SIMD128_TO_SIMD128_ARG) {
-            auto rex = simd_rex(dest, base);
-            if (rex)
-                push_byte(rex);
-            push_bytes({k2ByteOpcodePrefix, static_cast<uint8_t>(XORPS_xmm_to_xmm_or_m128), modrm(mod_field::register_direct, dest, base)});
-        }
-
-        void emit_inc(REG_ARG) { emit_reg_to_reg(opcode::INC_rm8, opcode::INC_rm16_to_64, _reg, static_cast<grp>(0)); }
-
-        void emit_inc(MEM_ARG) { emit_reg_to_mem(opcode::INC_rm8, opcode::INC_rm16_to_64, m, static_cast<grp>(0)); }
-
-        void emit_dec(REG_ARG) { emit_reg_to_reg(opcode::DEC_rm8, opcode::INC_rm16_to_64, _reg, static_cast<grp>(1)); }
-
-        void emit_dec(MEM_ARG) { emit_reg_to_mem(opcode::DEC_rm8, opcode::INC_rm16_to_64, m, static_cast<grp>(1)); }
-
-        void emit_call(REG_ARG) { // we will not support 64
-            emit_reg_to_reg(opcode::CALL_rm16_or_32, opcode::CALL_rm16_or_32, _reg, static_cast<grp>(2));
-        }
-
-        void emit_call(MEM_ARG) { emit_reg_to_mem(opcode::CALL_rm16_or_32, opcode::CALL_rm16_or_32, m, static_cast<grp>(2)); }
-
-        void emit_jmp(REG_ARG) { emit_reg_to_reg(opcode::JMP_rm16_or_32, opcode::JMP_rm16_or_32, _reg, static_cast<grp>(4)); }
-
-        void emit_jmp(MEM_ARG) { emit_reg_to_mem(opcode::JMP_rm16_or_32, opcode::JMP_rm16_or_32, m, static_cast<grp>(4)); }
-
-        void emit_push(MEM_ARG) { emit_reg_to_mem(opcode::PUSH_rm16_or_32, opcode::PUSH_rm16_or_32, m, static_cast<grp>(6)); }
-
-        void emit_syscall() {
-            push_byte(k2ByteOpcodePrefix);
-            push_byte(opcode_2b::SYSCALL);
-        }
-
-        void emit_jo_near(REL32_ARG) { emit_near_jump(opcode_2b::JO_rel32, target_address); }
-
-        void emit_jno_near(REL32_ARG) { emit_near_jump(opcode_2b::JNO_rel32, target_address); }
-
-        void emit_jb_near(REL32_ARG) { emit_near_jump(opcode_2b::JB_rel32, target_address); }
-
-        void emit_jnb_near(REL32_ARG) { emit_near_jump(opcode_2b::JNB_rel32, target_address); }
-
-        void emit_jz_near(REL32_ARG) { emit_near_jump(opcode_2b::JZ_rel32, target_address); }
-
-        void emit_jnz_near(REL32_ARG) { emit_near_jump(opcode_2b::JNZ_rel32, target_address); }
-
-        void emit_jbe_near(REL32_ARG) { emit_near_jump(opcode_2b::JBE_rel32, target_address); }
-
-        void emit_jnbe_near(REL32_ARG) { emit_near_jump(opcode_2b::JNBE_rel32, target_address); }
-
-        void emit_js_near(REL32_ARG) { emit_near_jump(opcode_2b::JS_rel32, target_address); }
-
-        void emit_jns_near(REL32_ARG) { emit_near_jump(opcode_2b::JNS_rel32, target_address); }
-
-        void emit_jp_near(REL32_ARG) { emit_near_jump(opcode_2b::JP_rel32, target_address); }
-
-        void emit_jnp_near(REL32_ARG) { emit_near_jump(opcode_2b::JNP_rel32, target_address); }
-
-        void emit_jl_near(REL32_ARG) { emit_near_jump(opcode_2b::JL_rel32, target_address); }
-
-        void emit_jnl_near(REL32_ARG) { emit_near_jump(opcode_2b::JNL_rel32, target_address); }
-
-        void emit_jle_near(REL32_ARG) { emit_near_jump(opcode_2b::JLE_rel32, target_address); }
-
-        void emit_jnle_near(REL32_ARG) { emit_near_jump(opcode_2b::JNLE_rel32, target_address); }
-
-        void emit_call(REL32_ARG) { emit_long_jump(opcode::CALL_rel32, target_address); }
-
-        void emit_jmp_near(REL32_ARG) { emit_long_jump(opcode::JMP_rel32, target_address); }
-
+        // ---- condition codes: Jcc rel8 70+n, Jcc rel32 0F 80+n, SETcc 0F 90+n
+#define X86_CONDITIONS(X) X(o, 0) X(no, 1) X(b, 2) X(nb, 3) X(z, 4) X(nz, 5) X(be, 6) X(nbe, 7) X(s, 8) X(ns, 9) X(p, 10) X(np, 11) X(l, 12) X(nl, 13) X(le, 14) X(nle, 15)
+#define X86_CC(cc, n)                                                                                    \
+    void emit_j##cc##_short(REL8_ARG) { emit_short_jump(0x70 + n, target_address); }                     \
+    void emit_j##cc##_near(REL32_ARG) { emit_jump({k2ByteOpcodePrefix, 0x80 + n}, target_address); }     \
+    void emit_set##cc(REG_ARG) { emit_group(0x90 + n, 0x90 + n, 0, _reg, true); }                        \
+    void emit_set##cc(MEM_ARG) { emit_group(0x90 + n, 0x90 + n, 0, m, true); }
+        X86_CONDITIONS(X86_CC)
+#undef X86_CC
+#undef X86_CONDITIONS
+
+        void emit_call(REL32_ARG) { emit_jump({opcode::CALL_rel32}, target_address); }
+        void emit_jmp_near(REL32_ARG) { emit_jump({opcode::JMP_rel32}, target_address); }
         void emit_jmp_short(REL8_ARG) { emit_short_jump(opcode::JMP_rel8, target_address); }
+
+        // ---- imul r, r/m, imm: 6B /r ib | 69 /r id
+        void emit_imul_r64_imm(const grp& dest, const grp& base, const std::int64_t imm) {
+            const bool is_8 = imm >= -128 && imm <= 127;
+            enc.modrm(0, false, true, {static_cast<std::uint8_t>(is_8 ? 0x6B : 0x69)}, reg_num(dest), rm_arg::r(reg_num(base)));
+            emit_imm(imm, is_8 ? 1 : 4);
+        }
+
+        void emit_imul(const IsGrp auto& dest, const IsGrp auto& base, const std::integral auto& imm) {
+            no_imm64(imm);
+            emit_imul_r64_imm(dest, base, static_cast<std::int64_t>(imm));
+        }
+
+        void emit_imul(const IsGrp auto& dest, const IsMem auto& base, const std::integral auto& imm) {
+            no_imm64(imm);
+            emit_mem_imm(0x6B, 0x69, base, imm, reg_num(dest), imm_mode::no_64);
+        }
+
+        // ---- test, xchg, mov, lea
+        void emit_test(REG_TO_REG_ARG) { emit_reg_to_reg(0x84, 0x85, dest, base); }
+        void emit_test(REG_TO_MEM_ARG) { emit_reg_to_mem(0x84, 0x85, dest, base); }
+        void emit_test(IMM_TO_REG_ARG) { emit_reg_imm(0xF6, 0xF7, dest, imm, 1, imm_mode::no_64); }
+        void emit_test(IMM_TO_MEM_ARG) { emit_mem_imm(0xF6, 0xF7, dest, imm, 1, imm_mode::no_64); }
+
+        void emit_xchg(REG_TO_REG_ARG) { emit_reg_to_reg(0x86, 0x87, dest, base); }
+        void emit_xchg(MEM_TO_REG_ARG) { emit_reg_to_mem(0x86, 0x87, base, dest); }
+
+        void emit_mov(REG_TO_REG_ARG) { emit_reg_to_reg(0x88, 0x89, dest, base); }
+        void emit_mov(REG_TO_MEM_ARG) { emit_reg_to_mem(0x88, 0x89, dest, base); }
+        void emit_mov(MEM_TO_REG_ARG) { emit_reg_to_mem(0x8A, 0x8B, base, dest); }
+        void emit_mov(IMM_TO_REG_ARG) { emit_reg_imm_basic(0xB0, 0xB8, dest, imm); }
+        void emit_mov(IMM_TO_MEM_ARG) {
+            const int bits = reg_bits(dest.reg);
+            emit_mem_imm(0xC6, 0xC7, dest, imm, 0, bits == 8 ? imm_mode::do_8 : bits == 16 ? imm_mode::do_16 : imm_mode::no_64);
+        }
+
+        void emit_lea(MEM_TO_REG_ARG) { emit_reg_to_mem(0x8D, 0x8D, base, dest); }
+
+        // zero- and sign-extension from 8 or 16 bits, and from 32 with movsxd
+        void emit_movzx(REG_TO_REG_ARG, bool is_8 = true) { emit_reg_to_reg(is_8 ? 0xB6 : 0xB7, is_8 ? 0xB6 : 0xB7, base, dest, true); }
+        void emit_movzx(MEM_TO_REG_ARG, bool is_8 = true) { emit_reg_to_mem(is_8 ? 0xB6 : 0xB7, is_8 ? 0xB6 : 0xB7, base, dest, true); }
+        void emit_movsx(REG_TO_REG_ARG, bool is_8 = true) { emit_reg_to_reg(is_8 ? 0xBE : 0xBF, is_8 ? 0xBE : 0xBF, base, dest, true); }
+        void emit_movsx(MEM_TO_REG_ARG, bool is_8 = true) { emit_reg_to_mem(is_8 ? 0xBE : 0xBF, is_8 ? 0xBE : 0xBF, base, dest, true); }
+        void emit_movsxd(REG_TO_REG_ARG) { emit_reg_to_reg(0x63, 0x63, base, dest); }
+        void emit_movsxd(MEM_TO_REG_ARG) { emit_reg_to_mem(0x63, 0x63, base, dest); }
+
+        // ---- no operands
+        void emit_nop() { push_byte(opcode::NOP); }
+        void emit_retn() { push_byte(opcode::RETN); }
+        void emit_ret() { emit_retn(); }
+        void emit_retf() { push_byte(opcode::RETF); }
+        void emit_cqo() { push_bytes({rex_w, opcode::CWD}); } // sign-extend rax into rdx:rax
+        void emit_syscall() { push_bytes({k2ByteOpcodePrefix, opcode_2b::SYSCALL}); }
 
         void emit_function_prologue() {
             emit_push(rbp);
@@ -1574,291 +480,48 @@ namespace occult::x86_64 {
             emit_pop(rbp);
         }
 
-        void emit_seto(REG_ARG) { emit_setX_reg8(opcode_2b::SETO_rm8, _reg); }
+        // ---- SSE, xmm with xmm: [prefix] 0F op /r
+#define X86_SSE(name, prefix, op) \
+    void name(SIMD128_TO_SIMD128_ARG) { emit_simd(prefix, op, static_cast<int>(dest), rm_arg::r(static_cast<int>(base))); }
+        X86_SSE(emit_xorps, 0, 0x57)
+        X86_SSE(emit_addsd, kREPNE_Prefix, 0x58)
+        X86_SSE(emit_addss, kREP_Prefix, 0x58)
+        X86_SSE(emit_subsd, kREPNE_Prefix, 0x5C)
+        X86_SSE(emit_subss, kREP_Prefix, 0x5C)
+        X86_SSE(emit_mulsd, kREPNE_Prefix, 0x59)
+        X86_SSE(emit_mulss, kREP_Prefix, 0x59)
+        X86_SSE(emit_divsd, kREPNE_Prefix, 0x5E)
+        X86_SSE(emit_divss, kREP_Prefix, 0x5E)
+        X86_SSE(emit_cvtss2sd, kREP_Prefix, 0x5A)
+        X86_SSE(emit_cvtsd2ss, kREPNE_Prefix, 0x5A)
+        X86_SSE(emit_movss, kREP_Prefix, 0x10)
+        X86_SSE(emit_movsd, kREPNE_Prefix, 0x10)
+        X86_SSE(emit_comiss, 0, 0x2F)
+        X86_SSE(emit_comisd, operand_size_override, 0x2F)
+#undef X86_SSE
 
-        void emit_seto(MEM_ARG) { emit_setX_mem8(opcode_2b::SETO_rm8, m); }
+        void emit_movss(SIMD128_TO_MEM_ARG) { emit_simd_mem(kREP_Prefix, 0x11, base, dest); }
+        void emit_movss(MEM_TO_SIMD128_ARG) { emit_simd_mem(kREP_Prefix, 0x10, dest, base); }
+        void emit_movsd(SIMD128_TO_MEM_ARG) { emit_simd_mem(kREPNE_Prefix, 0x11, base, dest); }
+        void emit_movsd(MEM_TO_SIMD128_ARG) { emit_simd_mem(kREPNE_Prefix, 0x10, dest, base); }
 
-        void emit_setno(REG_ARG) { emit_setX_reg8(opcode_2b::SETNO_rm8, _reg); }
+        // between a general register and an xmm register, bits preserved: 66 [REX.W] 0F 6E/7E /r
+        void emit_movq(REG_TO_SIMD128_ARG) { emit_simd(operand_size_override, 0x6E, static_cast<int>(dest), rm_arg::r(reg_num(base)), reg_bits(base) == 64); }
+        void emit_movq(const grp& dest, const simd128& base) { emit_simd(operand_size_override, 0x7E, static_cast<int>(base), rm_arg::r(reg_num(dest)), reg_bits(dest) == 64); }
+        void emit_movd(REG_TO_SIMD128_ARG) { emit_simd(operand_size_override, 0x6E, static_cast<int>(dest), rm_arg::r(reg_num(base)), reg_bits(base) == 64); }
 
-        void emit_setno(MEM_ARG) { emit_setX_mem8(opcode_2b::SETNO_rm8, m); }
-
-        void emit_setb(REG_ARG) { emit_setX_reg8(opcode_2b::SETB_rm8, _reg); }
-
-        void emit_setb(MEM_ARG) { emit_setX_mem8(opcode_2b::SETB_rm8, m); }
-
-        void emit_setnb(REG_ARG) { emit_setX_reg8(opcode_2b::SETNB_rm8, _reg); }
-
-        void emit_setnb(MEM_ARG) { emit_setX_mem8(opcode_2b::SETNB_rm8, m); }
-
-        void emit_setz(REG_ARG) { emit_setX_reg8(opcode_2b::SETZ_rm8, _reg); }
-
-        void emit_setz(MEM_ARG) { emit_setX_mem8(opcode_2b::SETZ_rm8, m); }
-
-        void emit_setnz(REG_ARG) { emit_setX_reg8(opcode_2b::SETNZ_rm8, _reg); }
-
-        void emit_setnz(MEM_ARG) { emit_setX_mem8(opcode_2b::SETNZ_rm8, m); }
-
-        void emit_setbe(REG_ARG) { emit_setX_reg8(opcode_2b::SETBE_rm8, _reg); }
-
-        void emit_setbe(MEM_ARG) { emit_setX_mem8(opcode_2b::SETBE_rm8, m); }
-
-        void emit_setnbe(REG_ARG) { emit_setX_reg8(opcode_2b::SETNBE_rm8, _reg); }
-
-        void emit_setnbe(MEM_ARG) { emit_setX_mem8(opcode_2b::SETNBE_rm8, m); }
-
-        void emit_sets(REG_ARG) { emit_setX_reg8(opcode_2b::SETS_rm8, _reg); }
-
-        void emit_sets(MEM_ARG) { emit_setX_mem8(opcode_2b::SETS_rm8, m); }
-
-        void emit_setns(REG_ARG) { emit_setX_reg8(opcode_2b::SETNS_rm8, _reg); }
-
-        void emit_setns(MEM_ARG) { emit_setX_mem8(opcode_2b::SETNS_rm8, m); }
-
-        void emit_setp(REG_ARG) { emit_setX_reg8(opcode_2b::SETP_rm8, _reg); }
-
-        void emit_setp(MEM_ARG) { emit_setX_mem8(opcode_2b::SETP_rm8, m); }
-
-        void emit_setnp(REG_ARG) { emit_setX_reg8(opcode_2b::SETNP_rm8, _reg); }
-
-        void emit_setnp(MEM_ARG) { emit_setX_mem8(opcode_2b::SETNP_rm8, m); }
-
-        void emit_setl(REG_ARG) { emit_setX_reg8(opcode_2b::SETL_rm8, _reg); }
-
-        void emit_setl(MEM_ARG) { emit_setX_mem8(opcode_2b::SETL_rm8, m); }
-
-        void emit_setnl(REG_ARG) { emit_setX_reg8(opcode_2b::SETNL_rm8, _reg); }
-
-        void emit_setnl(MEM_ARG) { emit_setX_mem8(opcode_2b::SETNL_rm8, m); }
-
-        void emit_setle(REG_ARG) { emit_setX_reg8(opcode_2b::SETLE_rm8, _reg); }
-
-        void emit_setle(MEM_ARG) { emit_setX_mem8(opcode_2b::SETLE_rm8, m); }
-
-        void emit_setnle(REG_ARG) { emit_setX_reg8(opcode_2b::SETNLE_rm8, _reg); }
-
-        void emit_setnle(MEM_ARG) { emit_setX_mem8(opcode_2b::SETNLE_rm8, m); }
-
-        /* for these ones, the other thing to shift by is in cl */
-        void emit_shl(REG_ARG) { emit_reg_to_reg(opcode::SHR_rm8_CL, opcode::SHR_rm16_to_64_CL, _reg, static_cast<grp>(4), false); }
-
-        void emit_shr(REG_ARG) { emit_reg_to_reg(opcode::SHR_rm8_CL, opcode::SHR_rm16_to_64_CL, _reg, static_cast<grp>(5), false); }
-
-        void emit_sar(REG_ARG) { emit_reg_to_reg(opcode::SAR_rm8_CL, opcode::SAR_rm16_to_64_CL, _reg, static_cast<grp>(7), false); }
-
-        /* only 8/16 bits ZERO EXTEND */
-        void emit_movzx(REG_TO_REG_ARG, bool is_8 = true) {
-            if (is_8) {
-                emit_reg_to_reg(static_cast<opcode>(opcode_2b::MOVZX_r16_to_64_rm8), static_cast<opcode>(opcode_2b::MOVZX_r16_to_64_rm8), base, dest, true);
-            }
-            else {
-                emit_reg_to_reg(static_cast<opcode>(opcode_2b::MOVZX_r16_to_64_rm16), static_cast<opcode>(opcode_2b::MOVZX_r16_to_64_rm16), base, dest, true);
-            }
-        }
-
-        /* only 8/16 bits ZERO EXTEND */
-        void emit_movzx(MEM_TO_REG_ARG, bool is_8 = true) {
-            if (is_8) {
-                emit_reg_to_mem(static_cast<opcode>(opcode_2b::MOVZX_r16_to_64_rm8), static_cast<opcode>(opcode_2b::MOVZX_r16_to_64_rm8), base, dest, true);
-            }
-            else {
-                emit_reg_to_mem(static_cast<opcode>(opcode_2b::MOVZX_r16_to_64_rm16), static_cast<opcode>(opcode_2b::MOVZX_r16_to_64_rm16), base, dest, true);
-            }
-        }
-
-        /* only 8/16 bits */
-        void emit_movsx(REG_TO_REG_ARG, bool is_8 = true) {
-            if (is_8) {
-                emit_reg_to_reg(static_cast<opcode>(opcode_2b::MOVSX_r16_to_64_rm8), static_cast<opcode>(opcode_2b::MOVSX_r16_to_64_rm8), base, dest, true);
-            }
-            else {
-                emit_reg_to_reg(static_cast<opcode>(opcode_2b::MOVSX_r16_to_64_rm16), static_cast<opcode>(opcode_2b::MOVSX_r16_to_64_rm16), base, dest, true);
-            }
-        }
-
-        /* only 8/16 bits */
-        void emit_movsx(MEM_TO_REG_ARG, bool is_8 = true) {
-            if (is_8) {
-                emit_reg_to_mem(static_cast<opcode>(opcode_2b::MOVSX_r16_to_64_rm8), static_cast<opcode>(opcode_2b::MOVSX_r16_to_64_rm8), base, dest, true);
-            }
-            else {
-                emit_reg_to_mem(static_cast<opcode>(opcode_2b::MOVSX_r16_to_64_rm16), static_cast<opcode>(opcode_2b::MOVSX_r16_to_64_rm16), base, dest, true);
-            }
-        }
-
-        /* 32 to 64 */
-        void emit_movsxd(REG_TO_REG_ARG) { emit_reg_to_reg(opcode::MOVSXD_r64_or_32_rm32, opcode::MOVSXD_r64_or_32_rm32, base, dest); }
-
-        /* 32 to 64 */
-        void emit_movsxd(MEM_TO_REG_ARG) { emit_reg_to_mem(opcode::MOVSXD_r64_or_32_rm32, opcode::MOVSXD_r64_or_32_rm32, base, dest); }
-
-        // move value into sse registers from GRP (single or double precision)
-        void emit_movq(REG_TO_SIMD128_ARG) { emit_reg_to_simd128(float_opcode_2b::MOVQ_xmm_to_rm32_to_64, base, dest, {operand_size_override}); }
-
-        // move value from sse register to GRP (bit-preserving, 66 REX.W 0F 7E /r)
-        void emit_movq(const grp& dest, const simd128& base) { emit_reg_to_simd128(float_opcode_2b::MOVQ_rm64_from_xmm, dest, base, {operand_size_override}); }
-
-        // move value into sse registers from GRP (single or double precision)
-        void emit_movd(REG_TO_SIMD128_ARG) { emit_reg_to_simd128(float_opcode_2b::MOVD_xmm_to_rm32_to_64, base, dest, {operand_size_override}); }
-
-        // add scalar packed double precision
-        void emit_addsd(SIMD128_TO_SIMD128_ARG) {
-            push_byte(kREPNE_Prefix);
-            auto rex = simd_rex(dest, base);
-            if (rex)
-                push_byte(rex);
-            push_bytes({k2ByteOpcodePrefix, static_cast<uint8_t>(ADDSD_xmm_to_xmm_or_m64), modrm(mod_field::register_direct, dest, base)});
-        }
-
-        // add scalar packed single precision
-        void emit_addss(SIMD128_TO_SIMD128_ARG) {
-            push_byte(kREP_Prefix);
-            auto rex = simd_rex(dest, base);
-            if (rex)
-                push_byte(rex);
-            push_bytes({k2ByteOpcodePrefix, static_cast<uint8_t>(ADDSS_xmm_to_xmm_or_m32), modrm(mod_field::register_direct, dest, base)});
-        }
-
-        void emit_subsd(SIMD128_TO_SIMD128_ARG) {
-            push_byte(kREPNE_Prefix);
-            auto rex = simd_rex(dest, base);
-            if (rex)
-                push_byte(rex);
-            push_bytes({k2ByteOpcodePrefix, static_cast<uint8_t>(SUBSD_xmm_to_xmm_or_m64), modrm(mod_field::register_direct, dest, base)});
-        }
-
-        void emit_subss(SIMD128_TO_SIMD128_ARG) {
-            push_byte(kREP_Prefix);
-            auto rex = simd_rex(dest, base);
-            if (rex)
-                push_byte(rex);
-            push_bytes({k2ByteOpcodePrefix, static_cast<uint8_t>(SUBSS_xmm_to_xmm_or_m32), modrm(mod_field::register_direct, dest, base)});
-        }
-
-        void emit_mulsd(SIMD128_TO_SIMD128_ARG) {
-            push_byte(kREPNE_Prefix);
-            auto rex = simd_rex(dest, base);
-            if (rex)
-                push_byte(rex);
-            push_bytes({k2ByteOpcodePrefix, static_cast<uint8_t>(MULSD_xmm_to_xmm_or_m64), modrm(mod_field::register_direct, dest, base)});
-        }
-
-        void emit_mulss(SIMD128_TO_SIMD128_ARG) {
-            push_byte(kREP_Prefix);
-            auto rex = simd_rex(dest, base);
-            if (rex)
-                push_byte(rex);
-            push_bytes({k2ByteOpcodePrefix, static_cast<uint8_t>(MULSS_xmm_to_xmm_or_m32), modrm(mod_field::register_direct, dest, base)});
-        }
-
-        void emit_divsd(SIMD128_TO_SIMD128_ARG) {
-            push_byte(kREPNE_Prefix);
-            auto rex = simd_rex(dest, base);
-            if (rex)
-                push_byte(rex);
-            push_bytes({k2ByteOpcodePrefix, static_cast<uint8_t>(DIVSD_xmm_to_xmm_or_m64), modrm(mod_field::register_direct, dest, base)});
-        }
-
-        void emit_divss(SIMD128_TO_SIMD128_ARG) {
-            push_byte(kREP_Prefix);
-            auto rex = simd_rex(dest, base);
-            if (rex)
-                push_byte(rex);
-            push_bytes({k2ByteOpcodePrefix, static_cast<uint8_t>(DIVSS_xmm_to_xmm_or_m32), modrm(mod_field::register_direct, dest, base)});
-        }
-
-        void emit_cvttsd2si(const grp& dst, const simd128& src) {
-            const auto src_val = static_cast<std::uint8_t>(src) & 7;
-            const auto dst_val = static_cast<std::uint8_t>(rebase_register(dst));
-            std::uint8_t rex = static_cast<std::uint8_t>(rex_w);
-            if (REG_RANGE(dst, r8, r15))
-                rex |= 0x04; // REX.R extends reg field
-            if (static_cast<std::uint8_t>(src) >= 8)
-                rex |= 0x01; // REX.B extends xmm8-15
-            push_bytes({kREPNE_Prefix, rex, k2ByteOpcodePrefix, static_cast<std::uint8_t>(CVTTSD2SI_xmm_or_m64_to_r32_to_64), static_cast<std::uint8_t>((0b11 << 6) | (dst_val << 3) | src_val)});
-        }
-
-        void emit_cvtsi2sd(const simd128& dst, const grp& src) {
-            const auto dst_val = static_cast<std::uint8_t>(dst) & 7;
-            const auto src_val = static_cast<std::uint8_t>(rebase_register(src));
-            std::uint8_t rex = static_cast<std::uint8_t>(rex_w);
-            if (static_cast<std::uint8_t>(dst) >= 8)
-                rex |= 0x04; // REX.R extends xmm8-15 in reg field
-            if (REG_RANGE(src, r8, r15))
-                rex |= 0x01; // REX.B extends r8-r15 in r/m field
-            push_bytes({kREPNE_Prefix, rex, k2ByteOpcodePrefix, static_cast<std::uint8_t>(CVTSI2SD_rm32_to_64_to_xmm), static_cast<std::uint8_t>((0b11 << 6) | (dst_val << 3) | src_val)});
-        }
-
-        void emit_cvttss2si(const grp& dst, const simd128& src) {
-            const auto src_val = static_cast<std::uint8_t>(src) & 7;
-            const auto dst_val = static_cast<std::uint8_t>(rebase_register(dst));
-            std::uint8_t rex = static_cast<std::uint8_t>(rex_w);
-            if (REG_RANGE(dst, r8, r15))
-                rex |= 0x04; // REX.R extends reg field
-            if (static_cast<std::uint8_t>(src) >= 8)
-                rex |= 0x01; // REX.B extends xmm8-15
-            push_bytes({kREP_Prefix, rex, k2ByteOpcodePrefix, static_cast<std::uint8_t>(CVTTSD2SI_xmm_or_m64_to_r32_to_64), static_cast<std::uint8_t>((0b11 << 6) | (dst_val << 3) | src_val)});
-        }
-
-        void emit_cvtsi2ss(const simd128& dst, const grp& src) {
-            const auto dst_val = static_cast<std::uint8_t>(dst) & 7;
-            const auto src_val = static_cast<std::uint8_t>(rebase_register(src));
-            std::uint8_t rex = static_cast<std::uint8_t>(rex_w);
-            if (static_cast<std::uint8_t>(dst) >= 8)
-                rex |= 0x04; // REX.R extends xmm8-15 in reg field
-            if (REG_RANGE(src, r8, r15))
-                rex |= 0x01; // REX.B extends r8-r15 in r/m field
-            push_bytes({kREP_Prefix, rex, k2ByteOpcodePrefix, static_cast<std::uint8_t>(CVTSI2SD_rm32_to_64_to_xmm), static_cast<std::uint8_t>((0b11 << 6) | (dst_val << 3) | src_val)});
-        }
-
-        void emit_cvtss2sd(SIMD128_TO_SIMD128_ARG) {
-            push_byte(kREP_Prefix);
-            auto rex = simd_rex(dest, base);
-            if (rex)
-                push_byte(rex);
-            push_bytes({k2ByteOpcodePrefix, static_cast<uint8_t>(CVTSS2SD_xmm_or_m32_to_xmm), modrm(mod_field::register_direct, dest, base)});
-        }
-
-        void emit_cvtsd2ss(SIMD128_TO_SIMD128_ARG) {
-            push_byte(kREPNE_Prefix);
-            auto rex = simd_rex(dest, base);
-            if (rex)
-                push_byte(rex);
-            push_bytes({k2ByteOpcodePrefix, static_cast<uint8_t>(CVTSD2SS_xmm_or_m64_to_xmm), modrm(mod_field::register_direct, dest, base)});
-        }
-
-        void emit_movss(SIMD128_TO_SIMD128_ARG) {
-            push_byte(kREP_Prefix);
-            auto rex = simd_rex(dest, base);
-            if (rex)
-                push_byte(rex);
-            push_bytes({k2ByteOpcodePrefix, static_cast<uint8_t>(MOVSD_xmm_or_m64_to_xmm), modrm(mod_field::register_direct, dest, base)});
-        }
-
-        void emit_movsd(SIMD128_TO_SIMD128_ARG) {
-            push_byte(kREPNE_Prefix);
-            auto rex = simd_rex(dest, base);
-            if (rex)
-                push_byte(rex);
-            push_bytes({k2ByteOpcodePrefix, static_cast<uint8_t>(MOVSD_xmm_or_m64_to_xmm), modrm(mod_field::register_direct, dest, base)});
-        }
-
-        void emit_movss(SIMD128_TO_MEM_ARG) { emit_simd128_to_mem(static_cast<opcode>(MOVSS_xmm_to_xmm_or_m32), base, dest, {kREP_Prefix}); }
-
-        void emit_movss(MEM_TO_SIMD128_ARG) { emit_simd128_to_mem(static_cast<opcode>(MOVSS_xmm_or_m32_to_xmm), dest, base, {kREP_Prefix}); }
-
-        void emit_movsd(SIMD128_TO_MEM_ARG) { emit_simd128_to_mem(static_cast<opcode>(MOVSD_xmm_to_xmm_or_m64), base, dest, {kREPNE_Prefix}); }
-
-        void emit_movsd(MEM_TO_SIMD128_ARG) { emit_simd128_to_mem(static_cast<opcode>(MOVSD_xmm_or_m64_to_xmm), dest, base, {kREPNE_Prefix}); }
+        // integer <-> float conversions on 64-bit registers
+        void emit_cvttsd2si(const grp& dst, const simd128& src) { emit_simd(kREPNE_Prefix, 0x2C, reg_num(dst), rm_arg::r(static_cast<int>(src)), true); }
+        void emit_cvttss2si(const grp& dst, const simd128& src) { emit_simd(kREP_Prefix, 0x2C, reg_num(dst), rm_arg::r(static_cast<int>(src)), true); }
+        void emit_cvtsi2sd(const simd128& dst, const grp& src) { emit_simd(kREPNE_Prefix, 0x2A, static_cast<int>(dst), rm_arg::r(reg_num(src)), true); }
+        void emit_cvtsi2ss(const simd128& dst, const grp& src) { emit_simd(kREP_Prefix, 0x2A, static_cast<int>(dst), rm_arg::r(reg_num(src)), true); }
 
         void emit_fmod_double(simd128 result, simd128 x, simd128 y, simd128 temp1, simd128 temp2, grp temp_gpr) {
             emit_movsd(temp1, x);
             emit_divsd(temp1, y);
-
             emit_cvttsd2si(temp_gpr, temp1);
             emit_cvtsi2sd(temp2, temp_gpr);
-
             emit_mulsd(temp2, y);
-
             emit_movsd(result, x);
             emit_subsd(result, temp2);
         }
@@ -1866,29 +529,11 @@ namespace occult::x86_64 {
         void emit_fmod_float(simd128 result, simd128 x, simd128 y, simd128 temp1, simd128 temp2, grp temp_gpr) {
             emit_movss(temp1, x);
             emit_divss(temp1, y);
-
             emit_cvttss2si(temp_gpr, temp1);
             emit_cvtsi2ss(temp2, temp_gpr);
-
             emit_mulss(temp2, y);
-
             emit_movss(result, x);
             emit_subss(result, temp2);
-        }
-
-        void emit_comiss(SIMD128_TO_SIMD128_ARG) {
-            auto rex = simd_rex(dest, base);
-            if (rex)
-                push_byte(rex);
-            push_bytes({k2ByteOpcodePrefix, static_cast<uint8_t>(0x2F), modrm(mod_field::register_direct, dest, base)});
-        }
-
-        void emit_comisd(SIMD128_TO_SIMD128_ARG) {
-            push_byte(operand_size_override);
-            auto rex = simd_rex(dest, base);
-            if (rex)
-                push_byte(rex);
-            push_bytes({k2ByteOpcodePrefix, static_cast<uint8_t>(0x2F), modrm(mod_field::register_direct, dest, base)});
         }
     };
 } // namespace occult::x86_64

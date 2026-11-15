@@ -9,6 +9,7 @@
 #include <string>
 #include <unordered_map>
 #include <vector>
+#include "x86_64_writer.hpp"
 
 namespace occult::x86_64 {
     // what a `{name}` operand turns into
@@ -21,7 +22,7 @@ namespace occult::x86_64 {
         std::string name;
         std::size_t at;  // call: offset of the E8 opcode; address: offset of the rip disp32
         bool is_jump;    // jmp to a function (E9) instead of call (E8)
-        // [rip + name + n]: the n. whoever patches the symbol in adds it back.
+        // [rip + name + n]: the n, added back when the symbol is patched
         std::int64_t addend = 0;
         std::size_t end = 0;
     };
@@ -78,6 +79,7 @@ namespace occult::x86_64 {
         std::vector<line_t> lines;
         std::size_t line_no = 0;
         asm_output out;
+        encoder enc{out.bytes};
 
         static bool id_start(char c) { return std::isalpha(static_cast<unsigned char>(c)) || c == '_' || c == '.'; }
         static bool id_char(char c) { return std::isalnum(static_cast<unsigned char>(c)) || c == '_' || c == '.' || c == '$'; }
@@ -669,81 +671,33 @@ namespace occult::x86_64 {
         // prefixes entered on this line (lock/rep)
         std::vector<std::uint8_t> line_prefixes;
 
-        // ModRM/SIB/disp + REX + opcode. regfield may be an extension digit.
+        // ModRM-encoded instruction, through the writer's encoder. regfield may be
+        // an extension digit. A label in a rip operand is resolved in pass 2.
         void modrm_op(std::uint8_t mandatory, bool p66, bool rexw, std::initializer_list<std::uint8_t> opcode, int regfield, const operand& rm, int imm_bytes, bool force_rex = false) {
             for (auto p : line_prefixes) b(p);
-            if (rm.t == ot::mem && rm.seg) b(static_cast<std::uint8_t>(rm.seg));
-            if (p66) b(0x66);
-            if (mandatory) b(mandatory);
-
-            int rexr = (regfield >> 3) & 1, rexx = 0, rexb = 0;
+            rm_arg a;
             if (rm.t == ot::reg) {
-                rexb = (rm.reg >> 3) & 1;
+                a = rm_arg::r(rm.reg);
             }
             else {
-                if (rm.base >= 0) rexb = (rm.base >> 3) & 1;
-                if (rm.index >= 0) rexx = (rm.index >> 3) & 1;
+                a.base = rm.base;
+                a.index = rm.index;
+                a.scale = rm.scale;
+                a.disp = rm.disp;
+                a.rip = rm.rip;
+                a.seg = static_cast<std::uint8_t>(rm.seg);
             }
-            const std::uint8_t rex = static_cast<std::uint8_t>(0x40 | (rexw ? 8 : 0) | (rexr << 2) | (rexx << 1) | rexb);
-            if (rex != 0x40 || force_rex)
-                b(rex);
-            for (auto o : opcode) b(o);
-
-            const int reg3 = regfield & 7;
-            if (rm.t == ot::reg) {
-                b(static_cast<std::uint8_t>(0xC0 | (reg3 << 3) | (rm.reg & 7)));
-                return;
+            enc.modrm(mandatory, p66, rexw, opcode, regfield, a, force_rex);
+            if (rm.t != ot::reg && rm.rip && !rm.label.empty()) { // a label in this block, or an Occult function (patched by codegen)
+                const std::size_t at = here() - 4;
+                fixups_.push_back({fix_kind::rip, at, 4, true, at + 4 + static_cast<std::size_t>(imm_bytes), rm.label, {}, rm.disp, lines[line_no].line});
             }
-            // memory
-            if (rm.rip) {
-                b(static_cast<std::uint8_t>((reg3 << 3) | 5));
-                const std::size_t at = here();
-                imm_n(rm.disp, 4);
-                if (!rm.label.empty()) { // a label in this block, or an Occult function (patched by codegen)
-                    fixups_.push_back({fix_kind::rip, at, 4, true, at + 4 + static_cast<std::size_t>(imm_bytes), rm.label, {}, rm.disp, lines[line_no].line});
-                }
-                return;
-            }
-            if (rm.base < 0) { // [index*scale + disp] or [disp]
-                b(static_cast<std::uint8_t>((reg3 << 3) | 4));
-                int ss = rm.scale == 8 ? 3 : rm.scale == 4 ? 2 : rm.scale == 2 ? 1 : 0;
-                int idx = rm.index >= 0 ? (rm.index & 7) : 4;
-                if (rm.index == 4) throw std::runtime_error("rsp cannot be an index register");
-                b(static_cast<std::uint8_t>((ss << 6) | (idx << 3) | 5));
-                imm_n(rm.disp, 4);
-                return;
-            }
-            if (rm.index == 4)
-                throw std::runtime_error("rsp cannot be an index register");
-            const int base3 = rm.base & 7;
-            const bool need_sib = rm.index >= 0 || base3 == 4;
-            int mod;
-            if (rm.disp == 0 && base3 != 5) mod = 0;
-            else if (fits8(rm.disp)) mod = 1;
-            else mod = 2;
-            if (!fits32(rm.disp))
-                throw std::runtime_error("displacement does not fit in 32 bits");
-            b(static_cast<std::uint8_t>((mod << 6) | (reg3 << 3) | (need_sib ? 4 : base3)));
-            if (need_sib) {
-                int ss = rm.scale == 8 ? 3 : rm.scale == 4 ? 2 : rm.scale == 2 ? 1 : 0;
-                int idx = rm.index >= 0 ? (rm.index & 7) : 4;
-                b(static_cast<std::uint8_t>((ss << 6) | (idx << 3) | base3));
-            }
-            if (mod == 1) imm_n(rm.disp, 1);
-            else if (mod == 2) imm_n(rm.disp, 4);
         }
 
         // opcode with the register in its low bits (push/pop/mov imm/bswap/xchg)
         void reg_op(bool p66, bool rexw, std::initializer_list<std::uint8_t> opcode, int reg, bool force_rex = false) {
             for (auto p : line_prefixes) b(p);
-            if (p66) b(0x66);
-            const std::uint8_t rex = static_cast<std::uint8_t>(0x40 | (rexw ? 8 : 0) | ((reg >> 3) & 1));
-            if (rex != 0x40 || force_rex) b(rex);
-            std::size_t n = 0;
-            for (auto o : opcode) {
-                ++n;
-                b(n == opcode.size() ? static_cast<std::uint8_t>(o + (reg & 7)) : o);
-            }
+            enc.plus_reg(p66, rexw, opcode, reg, force_rex);
         }
 
         void plain(std::initializer_list<std::uint8_t> opcode, bool p66 = false, bool rexw = false) {
@@ -1531,7 +1485,7 @@ namespace occult::x86_64 {
                             out.calls.push_back({f.label, f.at - 1, f.kind == fix_kind::jmp});
                         }
                         else if (f.kind == fix_kind::rip) {
-                            // the end is carried: an immediate moves it
+                            // keep the end offset, since an immediate after the field moves it
                             out.addresses.push_back({f.label, f.at, false, f.addend, f.end});
                         }
                         else {

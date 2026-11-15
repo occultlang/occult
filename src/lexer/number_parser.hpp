@@ -59,7 +59,7 @@ namespace occult {
     template <typename ValueType>
     constexpr ValueType from_numerical_string(const std::string& number) { //  std::optional<std::string>
                                                                            //  identifier = std::nullopt
-        ValueType value;
+        ValueType value{};
 
         if constexpr (std::is_floating_point_v<ValueType>) {
             if (auto result = std::from_chars(number.data(), number.data() + number.size(), value); result.ec != std::errc()) {

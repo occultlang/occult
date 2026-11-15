@@ -79,28 +79,75 @@ namespace occult {
     std::string lexer::handle_escape_sequences(const char& type) {
         std::string lexeme;
 
+        auto is_octal_digit = [](char c) { return c >= '0' && c <= '7'; };
+        auto is_hex_digit = [](char c) {
+            return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+        };
+        auto hex_val = [](char c) -> int {
+            if (c >= '0' && c <= '9') return c - '0';
+            if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
+            return 10 + (c - 'A');
+        };
+
         while (pos < source.length() && source[pos] != type) {
             if (source[pos] == '\\') {
                 increment(0, 1, 1);
 
                 if (pos < source.length()) {
+                    // The standard C escapes, plus `\e` for ESC (a gcc/clang extension)
+                    // and the two numeric forms:
+                    //   \ooo    up to three octal digits (\033 is ESC)
+                    //   \xhh    one or more hex digits, as in `printf '\xff'`
                     switch (source[pos]) {
-                    case 'n':
-                        lexeme += '\n';
+                    case 'n':  lexeme += '\n';   break;
+                    case 'r':  lexeme += '\r';   break;
+                    case 't':  lexeme += '\t';   break;
+                    case '\\': lexeme += '\\';   break;
+                    case '\"': lexeme += '\"';   break;
+                    case '\'': lexeme += '\'';   break;
+                    case '0':
+                    case '1':
+                    case '2':
+                    case '3':
+                    case '4':
+                    case '5':
+                    case '6':
+                    case '7': {
+                        int value = source[pos] - '0';
+                        int digits = 1;
+                        while (digits < 3 && pos + 1 < source.length() && is_octal_digit(source[pos + 1])) {
+                            increment(0, 1, 1);
+                            value = value * 8 + (source[pos] - '0');
+                            digits++;
+                        }
+                        lexeme += static_cast<char>(value & 0xFF);
                         break;
-                    case 'r':
-                        lexeme += '\r';
+                    }
+                    case 'x': {
+                        if (pos + 1 < source.length() && is_hex_digit(source[pos + 1])) {
+                            int value = 0;
+                            while (pos + 1 < source.length() && is_hex_digit(source[pos + 1])) {
+                                increment(0, 1, 1);
+                                value = (value * 16 + hex_val(source[pos])) & 0xFF;
+                            }
+                            lexeme += static_cast<char>(value);
+                        }
+                        else {
+                            // No digits: keep both bytes so the mistake stays visible.
+                            lexeme += '\\';
+                            lexeme += 'x';
+                        }
                         break;
-                    case 't':
-                        lexeme += '\t';
-                        break;
-                    case '\\':
-                        lexeme += '\\';
-                        break;
-                    case '\"':
-                        lexeme += '\"';
-                        break;
+                    }
+                    case 'e':  lexeme += '\x1b'; break; // ESC
+                    case 'a':  lexeme += '\a';   break; // bell
+                    case 'b':  lexeme += '\b';   break; // backspace
+                    case 'f':  lexeme += '\f';   break; // form feed
+                    case 'v':  lexeme += '\v';   break; // vertical tab
+                    case '?':  lexeme += '?';    break; // trigraph-era, harmless
                     default:
+                        // unknown escape: keep both bytes so a typo stays visible
+                        lexeme += '\\';
                         lexeme += source[pos];
                         break;
                     }
@@ -117,7 +164,7 @@ namespace occult {
     }
 
     token_t lexer::handle_string() {
-        const auto start = column; // a token sits where it starts, not where it ends
+        const auto start = column; // the token's column is where it starts
         increment(0, 1, 1);
 
         const auto lexeme = handle_escape_sequences('\"');
@@ -130,7 +177,7 @@ namespace occult {
     }
 
     token_t lexer::handle_char() {
-        const auto start = column; // a token sits where it starts, not where it ends
+        const auto start = column; // the token's column is where it starts
         increment(0, 1, 1);
 
         const auto lexeme = handle_escape_sequences('\'');
@@ -143,7 +190,7 @@ namespace occult {
     }
 
     token_t lexer::handle_numeric() {
-        const auto start = column; // a token sits where it starts, not where it ends
+        const auto start = column; // the token's column is where it starts
         if (source[pos] == '0') {
             increment(0, 1, 1);
 
@@ -242,7 +289,7 @@ namespace occult {
     }
 
     token_t lexer::handle_delimiter() {
-        const auto start = column; // a token sits where it starts, not where it ends
+        const auto start = column; // the token's column is where it starts
         increment(0, 1, 1);
 
         return token_t(line, start, std::string(1, source[pos - 1]), delimiter_map[source[pos - 1]]);
@@ -461,17 +508,6 @@ namespace occult {
                         token.lexeme = "unary_minus";
                     }
                 }
-                /*else if (token.tt == bitwise_and_tt || token.tt == multiply_operator_tt)
-                { if (is_unary_context(previous_token_type)) { if (token.tt ==
-                bitwise_and_tt) { token.tt = reference_operator_tt; token.lexeme =
-                "reference_operator"; // ptr reference
-                    }
-                    else if (token.tt == multiply_operator_tt) {
-                      token.tt = dereference_operator_tt;
-                      token.lexeme = "dereference_operator"; // ptr dereference
-                    }
-                  }
-                }*/
 
                 token_stream.push_back(token);
                 previous_token_type = token.tt;

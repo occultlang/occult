@@ -71,7 +71,7 @@ namespace occult {
             }
         }
 
-        // now the tables, written back over the space left for them
+        // then fill in the tables in the space reserved for them
         std::size_t desc_off = descriptors_at;
         std::size_t thunk_off = thunks_at;
         for (const auto& im : imports) {

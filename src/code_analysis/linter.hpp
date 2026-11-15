@@ -1,4 +1,5 @@
 #pragma once
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -23,6 +24,7 @@ namespace occult {
         const std::string* file = nullptr; // position, from the CST node it was found in (line 0 = unknown)
         std::uint32_t line = 0;
         std::uint32_t column = 0;
+        std::string origin; // "path:line" of the enclosing statement, a fallback when line is 0
         lint_error(std::string msg, severity s = severity::error) : level(s), message(std::move(msg)) {}
     };
 
@@ -40,15 +42,20 @@ namespace occult {
 
         std::vector<std::unordered_map<std::string, std::string>> scope_stack;
         std::unordered_set<std::string> known_functions;
+        std::unordered_set<std::string> extern_function_names;
         std::unordered_map<std::string, std::string> fnptr_vars; // variable -> fn-pointer signature
         std::unordered_map<std::string, std::string> function_return_types;
         std::unordered_map<std::string, int> function_param_counts;     // -1 = variadic minimum count stored separately
         std::unordered_map<std::string, std::vector<std::string>> function_param_types;
         std::string current_return_type;
         std::unordered_map<std::string, int> function_min_param_counts; // minimum required args for variadic functions
+        std::vector<std::string> duplicate_definitions;   // names seen twice, reported as one summary
         std::vector<lint_error> errors;
         std::unordered_set<std::string> known_enum_types;
         std::unordered_set<std::string> const_variables;
+
+        std::unordered_set<std::string> function_labels;
+        static void collect_labels(cst* node, std::unordered_set<std::string>& labels);
 
         std::vector<index_entry> index;
         std::vector<std::unordered_map<std::string, const cst*>> decl_stack; // parallels scope_stack
@@ -74,11 +81,23 @@ namespace occult {
         std::string lookup_type(const std::string& name) const;
 
         void collect_functions();
+
+        std::optional<std::string> known_function_name(const std::string& name) const;
         void lint_expr(cst* node);
         void lint_expr_inner(cst* node);
         void place_errors(std::size_t from, const cst* node);
         void lint_block(cst_block* block_node);
+
+        void lint_stmt(cst* c);
+        void lint_condition(const std::vector<cst*>& cond);
+        void lint_children(cst* n);
+
         void lint_function(cst_function* func_node);
+
+        // Record a message, with `location` (the enclosing node stamped with
+        // an origin) appended when there is one.
+        void report(const std::string& msg, lint_error::severity sev = lint_error::severity::error);
+        std::string location;
 
         std::string infer_type_rpn(const std::vector<cst*>& nodes);
 
@@ -90,6 +109,11 @@ namespace occult {
         static bool is_type_node(cst_type t);
 
         void check_assignment_type(const std::string& var, const std::string& decl_type, const std::string& rhs_type);
+
+        void check_array_initializer_count(cst* array_node);
+        static std::string array_name_of(cst* array_node);
+
+        void check_printf_format(const std::string& key, cst* call_node);
 
     public:
         explicit linter(cst_root* root, bool debug = false) : root(root), debug(debug) {}

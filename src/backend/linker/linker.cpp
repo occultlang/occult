@@ -6,7 +6,7 @@
 
 namespace occult {
     void linker::link_blob(const std::string& binary_name, const std::vector<std::uint8_t>& code, const std::unordered_map<std::string, std::uint32_t>& function_locs,
-                           const std::vector<std::pair<std::size_t, std::uint64_t>>& string_relocs, const std::unordered_map<std::uint64_t, std::string>& string_literals,
+                           const std::vector<std::pair<std::size_t, std::uint64_t>>& string_relocs, const std::vector<std::pair<std::uint64_t, std::string>>& string_literals,
                            const std::vector<std::pair<std::size_t, std::int32_t>>& global_relocs, std::int32_t globals_size,
                            bool debug, bool showtime,
                            const std::vector<elf_import_use>& imports, const std::vector<std::string>& needed) {
@@ -107,13 +107,13 @@ namespace occult {
     }
 
     void linker::link_blob_so(const std::string& binary_name, const std::vector<std::uint8_t>& code, const std::unordered_map<std::string, std::uint32_t>& function_locs,
-                              const std::vector<std::pair<std::size_t, std::uint64_t>>& string_relocs, const std::unordered_map<std::uint64_t, std::string>& string_literals,
+                              const std::vector<std::pair<std::size_t, std::uint64_t>>& string_relocs, const std::vector<std::pair<std::uint64_t, std::string>>& string_literals,
                               const std::vector<std::pair<std::size_t, std::int32_t>>& global_relocs,
                               std::int32_t globals_size,
                               const std::vector<std::pair<std::string, std::string>>& exports,
                               const std::vector<elf_import_use>& imports,
                               const std::vector<std::string>& needed,
-                              bool debug, bool showtime) {
+                              [[maybe_unused]] bool debug, bool showtime) {
         auto start = std::chrono::high_resolution_clock::now();
 
         const std::size_t header_size = elf::shared_header_size();
@@ -178,7 +178,7 @@ namespace occult {
     }
 
     void linker::link_blob_pe(const std::string& binary_name, const std::vector<std::uint8_t>& code, const std::unordered_map<std::string, std::uint32_t>& function_locs,
-                              const std::vector<std::pair<std::size_t, std::uint64_t>>& string_relocs, const std::unordered_map<std::uint64_t, std::string>& string_literals,
+                              const std::vector<std::pair<std::size_t, std::uint64_t>>& string_relocs, const std::vector<std::pair<std::uint64_t, std::string>>& string_literals,
                               const std::vector<std::pair<std::size_t, std::int32_t>>& global_relocs, std::int32_t globals_size,
                               bool main_takes_args,
                               const std::vector<pe_import_use>& import_thunks,
@@ -375,12 +375,12 @@ namespace occult {
     }
 
     void linker::link_blob_dll(const std::string& binary_name, const std::vector<std::uint8_t>& code, const std::unordered_map<std::string, std::uint32_t>& function_locs,
-                               const std::vector<std::pair<std::size_t, std::uint64_t>>& string_relocs, const std::unordered_map<std::uint64_t, std::string>& string_literals,
+                               const std::vector<std::pair<std::size_t, std::uint64_t>>& string_relocs, const std::vector<std::pair<std::uint64_t, std::string>>& string_literals,
                                const std::vector<std::pair<std::size_t, std::int32_t>>& global_relocs,
                                std::int32_t globals_size,
                                const std::vector<std::pair<std::string, std::string>>& exports,
                                const std::vector<pe_import_use>& import_thunks,
-                               bool debug, bool showtime) {
+                               [[maybe_unused]] bool debug, bool showtime) {
         auto start = std::chrono::high_resolution_clock::now();
 
         std::vector<std::uint8_t> image(code.begin(), code.end());

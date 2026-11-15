@@ -107,7 +107,7 @@ namespace occult {
         static constexpr std::uint32_t text_rva = 0x1000;
         static constexpr std::uint64_t image_base = 0x140000000ULL;
 
-        // one DLL, and the names wanted from it
+        // a DLL and the names imported from it
         struct import {
             std::string dll;
             std::vector<std::string> names;

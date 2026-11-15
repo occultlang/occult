@@ -48,7 +48,7 @@ namespace occult {
             }
         }
 
-        // a 32-bit field, little-endian, written over whatever was there
+        // overwrite a 32-bit little-endian field
         void poke32(std::vector<std::uint8_t>& buf, std::size_t at, std::int32_t v) {
             for (int i = 0; i < 4; ++i) {
                 buf[at + i] = static_cast<std::uint8_t>((v >> (i * 8)) & 0xFF);
@@ -83,7 +83,7 @@ namespace occult {
                             const std::unordered_map<std::string, std::uint32_t>& function_locs,
                             const std::vector<std::string>& undefined,
                             const std::vector<reloc>& relocs,
-                            const std::unordered_map<std::uint64_t, std::string>& string_literals,
+                            const std::vector<std::pair<std::uint64_t, std::string>>& string_literals,
                             const std::vector<std::pair<std::size_t, std::uint64_t>>& string_relocs,
                             const std::vector<std::pair<std::size_t, std::int32_t>>& global_relocs,
                             const std::unordered_map<std::string, std::int32_t>& globals,
@@ -93,30 +93,18 @@ namespace occult {
                             bool debug,
                             bool defaultlibs,
                             const std::vector<std::string>& libraries) {
-        // the code is patched in place below, so it cannot be the caller's
+        // copied, since the code is patched in place below
         std::vector<std::uint8_t> text = code;
 
         // ----------------------------------------------------------- .rdata
-        // the shape every other backend uses: length in eight bytes, then
-        // the content, then eight zeros, so the pointer reads as a C
-        // const char *. sorted by their old address so two runs agree.
         std::vector<std::uint8_t> rdata;
         std::unordered_map<std::uint64_t, std::uint64_t> string_at;
-        {
-            std::vector<std::uint64_t> keys;
-            keys.reserve(string_literals.size());
-            for (const auto& [addr, _] : string_literals) {
-                keys.push_back(addr);
-            }
-            std::sort(keys.begin(), keys.end());
-            for (std::uint64_t addr : keys) {
-                const std::string& content = string_literals.at(addr);
-                const std::uint64_t len = content.size();
-                put(rdata, len);
-                string_at[addr] = rdata.size();
-                rdata.insert(rdata.end(), content.begin(), content.end());
-                rdata.insert(rdata.end(), 8, 0);
-            }
+        for (const auto& [addr, content] : string_literals) {
+            const std::uint64_t len = content.size();
+            put(rdata, len);
+            string_at[addr] = rdata.size();
+            rdata.insert(rdata.end(), content.begin(), content.end());
+            rdata.insert(rdata.end(), 8, 0);
         }
 
         const bool has_init = !init_fn.empty() && function_locs.count(init_fn) > 0;
@@ -195,10 +183,6 @@ namespace occult {
         }
 
         // ----------------------------------------------------- relocations
-        // COFF has no addend field: the value goes in the bytes being
-        // relocated. REL32 measures from four bytes past the field, where
-        // an ELF PC32 measures from the field itself, so the addend the
-        // code generator computed arrives here four short.
         bool failed = false;
         auto add_reloc = [&](section& s, std::uint32_t at, std::uint32_t sym, std::uint16_t type) {
             put(s.relocs, at);
@@ -307,7 +291,7 @@ namespace occult {
 
         put<std::uint16_t>(out, kMachineAmd64);
         put<std::uint16_t>(out, static_cast<std::uint16_t>(sections.size()));
-        put<std::uint32_t>(out, 0); // no timestamp, so two runs agree byte for byte
+        put<std::uint32_t>(out, 0); // no timestamp, so the output is reproducible
         put<std::uint32_t>(out, symtab_at);
         put<std::uint32_t>(out, static_cast<std::uint32_t>(syms.size()));
         put<std::uint16_t>(out, 0); // an object has no optional header

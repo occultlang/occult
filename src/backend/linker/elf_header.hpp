@@ -26,7 +26,7 @@ namespace occult { // https://wiki.osdev.org/ELF_Tutorial
         static elf_section_header generate_section_header(std::uint32_t sh_name, std::uint32_t sh_type, std::uint64_t sh_flags, std::uint64_t sh_addr, std::uint64_t sh_offset, std::uint64_t sh_size, std::uint32_t sh_link = 0,
                                                           std::uint32_t sh_info = 0, std::uint64_t sh_addralign = 1, std::uint64_t sh_entsize = 0);
 
-        // the loader every dynamically linked x86-64 Linux program names
+        // dynamic loader for x86-64 Linux
         static constexpr const char* interpreter = "/lib64/ld-linux-x86-64.so.2";
 
         static std::size_t dynamic_header_size();

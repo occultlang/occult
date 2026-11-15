@@ -169,7 +169,7 @@ namespace occult {
         auto addr_of = [&](std::size_t image_off) { return vaddr + header_size + image_off; };
         auto pad_to = [&](std::size_t a) { image.resize(align_to(image.size(), a), 0); };
 
-        // one symbol and one slot per name, however many places call it
+        // one symbol and one slot per name, shared by every call site
         std::vector<std::string> names;
         for (const auto& [name, field] : slot_uses) {
             if (std::find(names.begin(), names.end(), name) == names.end()) {
@@ -205,7 +205,7 @@ namespace occult {
         const std::size_t dynstr_off = image.size();
         image.insert(image.end(), dynstr.begin(), dynstr.end());
 
-        // nothing here is looked up by another object, so one empty bucket
+        // no other object looks symbols up here, so one bucket is enough
         pad_to(8);
         const std::size_t hash_off = image.size();
         const auto nsyms = static_cast<std::uint32_t>(names.size() + 1);
@@ -247,7 +247,7 @@ namespace occult {
         dyn(DT_NULL, 0);
         const std::size_t dynamic_size = image.size() - dynamic_off;
 
-        // every call site reaches its name's slot; rip is the end of the field
+        // point each call site at its name's slot (rip is the end of the field)
         for (const auto& [name, field] : slot_uses) {
             const auto slot = std::find(names.begin(), names.end(), name) - names.begin();
             const auto target = static_cast<std::int64_t>(addr_of(got_off + 8 * static_cast<std::size_t>(slot)));
@@ -255,7 +255,7 @@ namespace occult {
             for (int j = 0; j < 4; ++j) image[field + j] = static_cast<std::uint8_t>((disp >> (j * 8)) & 0xFF);
         }
 
-        // the headers, then the image, then what only tools read
+        // layout: headers, the loaded image, then sections that are not loaded
         const std::string_view interp(interpreter);
         const std::size_t phoff = sizeof(elf_header);
         const std::size_t interp_off = phoff + 5 * sizeof(elf_program_header);
@@ -299,7 +299,7 @@ namespace occult {
         section(".rela.dyn", SHT_RELA, SHF_ALLOC, header_size + rela_off, rela_size, dynsym_ix, 0, 8, sizeof(Elf64_Rela));
         section(".dynamic", SHT_DYNAMIC, SHF_ALLOC | SHF_WRITE, header_size + dynamic_off, dynamic_size, dynstr_ix, 0, 8,
                 sizeof(Elf64_Dyn));
-        // not loaded: it sits after the segment, and only tools read it
+        // not loaded: placed after the segment
         const Elf64_Word shstrndx = section(".shstrtab", SHT_STRTAB, 0, 0, 0, 0, 0, 1);
         sh[shstrndx].sh_addr = 0;
         sh[shstrndx].sh_offset = loaded;

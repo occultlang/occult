@@ -111,11 +111,6 @@ i64 __occult_err_payload_6 = 0;
 i64 __occult_err_payload_7 = 0;
 )";
 
-        std::string bare(const std::string& name) {
-            const auto at = name.rfind("::");
-            return at == std::string::npos ? name : name.substr(at + 2);
-        }
-
         // Build a __occult_rt::raise(type_id, message, where) call.
         std::unique_ptr<cst> make_raise_call(std::int64_t type_id, std::vector<std::unique_ptr<cst>>& message_nodes, const std::string& in_function, const std::string& origin) {
             auto call = cst::new_node<cst_functioncall>("start_call");
@@ -186,9 +181,6 @@ i64 __occult_err_payload_7 = 0;
             std::vector<std::string> field_names;
         };
 
-        // Returns name -> info for every struct marked `error`.  Walks the
-        // whole tree, including inside modules.  IDs are assigned 1..N in
-        // Build the id table: 0 is untyped, user types from 1.
         std::unordered_map<std::string, error_type_info> register_error_types(cst* root) {
             std::unordered_map<std::string, error_type_info> types;
             std::int64_t next_id = 1;

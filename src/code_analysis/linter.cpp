@@ -1,7 +1,9 @@
 #include "linter.hpp"
 #include <algorithm>
+#include <cctype>
 #include <functional>
 #include <iostream>
+#include <optional>
 #include "../util/color_defs.hpp"
 
 namespace occult {
@@ -19,12 +21,21 @@ namespace occult {
         }
     }
 
+    void linter::report(const std::string& msg, lint_error::severity sev) {
+        errors.emplace_back(msg, sev);
+        errors.back().origin = location; // printed only when no position gets attached
+    }
+
     bool linter::declare_var(const std::string& name, const std::string& type, const cst* at, const char* kind) {
         if (scope_stack.empty())
             return false;
         auto& top = scope_stack.back();
         if (top.count(name)) {
-            errors.emplace_back("Variable '" + name + "' redeclared in the same scope");
+            if (name.rfind("__occult_", 0) == 0) {
+                top[name] = type;
+                return true;
+            }
+            report("Variable '" + name + "' redeclared in the same scope");
             return false;
         }
         top[name] = type;
@@ -99,7 +110,7 @@ namespace occult {
         const cst* field = nullptr;
         std::function<void(cst*)> find = [&](cst* group) {
             for (const auto& f : group->get_children()) {
-                if (field || f.get() == group->get_children().front().get() && group == s->second) {
+                if (field || (f.get() == group->get_children().front().get() && group == s->second)) {
                     continue;
                 }
                 if (!f->get_children().empty() && f->get_children().front()->get_type() == cst_type::identifier) {
@@ -338,10 +349,14 @@ namespace occult {
         if (b == "<null>")
             return is_ptr(a) || types_compatible(a, "<number>");
 
+        // Pointers, int64 and uint64 share one 8-byte slot, so they assign to each other
         if (is_ptr(a) || is_ptr(b))
-            return a == "uint64" || b == "uint64";
-        if (a == "char" || b == "char")
-            return false;
+            return a == "uint64" || b == "uint64" || a == "int64" || b == "int64";
+
+        if (a == "char" || b == "char") {
+            const std::string& other = (a == "char") ? b : a;
+            return other == "char" || int_types.count(other) > 0 || other == "<number>";
+        }
 
         if (a == "<number>" && all_numeric.count(b))
             return true;
@@ -542,7 +557,7 @@ namespace occult {
                         is_zero.pop_back();
 
                         if (rhs_zero && (node->get_type() == cst_type::division_operator || node->get_type() == cst_type::modulo_operator)) {
-                            errors.emplace_back("Division by zero", lint_error::severity::warning);
+                            report("Division by zero", lint_error::severity::warning);
                         }
 
                         if (lhs.empty() || rhs.empty()) {
@@ -586,7 +601,7 @@ namespace occult {
                         if (lhs_null && rhs.ends_with('*'))
                             lhs = "<null>";
                         if (!types_compatible(lhs, rhs)) {
-                            errors.emplace_back("Type mismatch in comparison: cannot compare '" + lhs + "' with '" + rhs + "'");
+                            report("Type mismatch in comparison: cannot compare '" + lhs + "' with '" + rhs + "'");
                         }
                     }
                     stk.push_back("bool");
@@ -642,6 +657,21 @@ namespace occult {
         return stk.empty() ? "" : stk.back();
     }
 
+    std::optional<std::string> linter::known_function_name(const std::string& name) const {
+        if (known_functions.contains(name)) {
+            return name;
+        }
+
+        const auto sep = name.find("::");
+        if (sep != std::string::npos) {
+            const std::string stripped = name.substr(sep + 2);   // "::" is two wide
+            if (known_functions.contains(stripped)) {
+                return stripped;
+            }
+        }
+
+        return std::nullopt;
+    }
     void linter::collect_functions() {
         // register compiler built-in functions
         static const char* builtins[] = {
@@ -668,6 +698,8 @@ namespace occult {
         function_param_counts["__bitcast_i64"] = 1;
         function_param_counts["__bitcast_f32"] = 1;
         function_param_counts["__bitcast_i32"] = 1;
+        function_param_counts["printf"] = -1;
+        function_min_param_counts["printf"] = 1;
 
         for (const auto& c : root->get_children()) {
             if (c->get_type() == cst_type::enumeration) {
@@ -680,12 +712,17 @@ namespace occult {
             if (c->get_type() == cst_type::function) {
                 std::string func_name;
                 std::string return_type;
+                bool is_external = false;
 
                 for (const auto& child : c->get_children()) {
+                    if (child->get_type() == cst_type::func_is_external)
+                        is_external = true;
                     if (func_name.empty()) {
                         if (child->get_type() == cst_type::identifier) {
                             func_name = child->content;
-                            known_functions.insert(func_name);
+                            if (!known_functions.insert(func_name).second) {
+                                duplicate_definitions.push_back(func_name);
+                            }
                         }
                         continue;
                     }
@@ -730,6 +767,9 @@ namespace occult {
                     }
                 }
 
+                if (!func_name.empty() && is_external)
+                    extern_function_names.insert(func_name);
+
                 if (!func_name.empty() && !return_type.empty()) {
                     function_return_types[func_name] = return_type;
                 }
@@ -742,6 +782,11 @@ namespace occult {
                     std::cout << RESET << "\n";
                 }
             }
+        }
+
+        if (!duplicate_definitions.empty()) {
+            report(std::to_string(duplicate_definitions.size()) + " functions are defined more than once; the first body wins. A file reached by two include paths arrives twice (there are no include guards yet) -- name one of them with -d to see which",
+                   lint_error::severity::warning);
         }
     }
 
@@ -772,8 +817,8 @@ namespace occult {
         switch (node->get_type()) {
         case cst_type::identifier:
             {
-                if (!is_declared(node->content) && !known_functions.count(node->content)) {
-                    errors.emplace_back("Use of undeclared variable '" + node->content + "'");
+                if (!is_declared(node->content) && !known_function_name(node->content)) {
+                    report("Use of undeclared variable '" + node->content + "'");
                 }
                 note_use(node);
                 break;
@@ -785,68 +830,88 @@ namespace occult {
                     const auto& first = node->get_children().front();
                     if (first->get_type() == cst_type::identifier) {
                         const bool is_method_style = !first->content.empty() && first->content.front() == '.';
+
+                        int actual_args = 0;
+                        for (std::size_t i = 1; i < node->get_children().size(); ++i) {
+                            if (node->get_children().at(i)->get_type() == cst_type::functionargument) {
+                                actual_args++;
+                            }
+                        }
+
                         if (!is_method_style) {
                             note_use(first.get());
                         }
                         else {
                             note_method(node);
                         }
-                        if (auto fp = fnptr_vars.find(first->content); !is_method_style && fp != fnptr_vars.end() && is_declared(first->content)) {
+
+                        // `.name` is a method call; the IR resolves it from the receiver's type
+                        const auto known = is_method_style ? std::optional<std::string>()
+                                                           : known_function_name(first->content);
+
+                        if (is_method_style) {
+                            // resolved at IR time by the receiver's type
+                        }
+                        else if (auto fp = fnptr_vars.find(first->content); fp != fnptr_vars.end() && is_declared(first->content)) {
+                            // a function-pointer variable: arity comes from its signature
                             int expected = 0, depth = 0;
                             bool any = false;
-                            for (std::size_t i = 3; i < fp->second.size(); i++) {
-                                const char ch = fp->second[i];
+                            for (std::size_t j = 3; j < fp->second.size(); j++) {
+                                const char ch = fp->second[j];
                                 if (ch == '(') depth++;
                                 if (ch == ')') { if (depth == 0) break; depth--; }
                                 if (ch == ',' && depth == 0) expected++;
                                 else any = true;
                             }
                             if (any) expected++;
-                            int actual_args = 0;
-                            for (std::size_t i = 1; i < node->get_children().size(); ++i) {
-                                if (node->get_children().at(i)->get_type() == cst_type::functionargument) {
-                                    actual_args++;
-                                }
-                            }
                             if (actual_args != expected) {
-                                errors.emplace_back("Function pointer '" + first->content + "' expects " + std::to_string(expected) + " arguments, but " + std::to_string(actual_args) + " were provided");
+                                report("Function pointer '" + first->content + "' expects " + std::to_string(expected) + " arguments, but " + std::to_string(actual_args) + " were provided");
                             }
                         }
-                        else if (!is_method_style && !known_functions.count(first->content)) {
-                            errors.emplace_back("Call to undeclared function '" + first->content + "'");
+                        else if (!known) {
+                            report("Call to undeclared function '" + first->content + "'");
                         }
-                        else if (!is_method_style) {
-                            // count actual arguments (functionargument nodes)
-                            int actual_args = 0;
-                            for (std::size_t i = 1; i < node->get_children().size(); ++i) {
-                                if (node->get_children().at(i)->get_type() == cst_type::functionargument) {
-                                    actual_args++;
+                        else {
+                            const std::string& key = *known;
+
+                            auto pc_it = function_param_counts.find(key);
+                            if (pc_it == function_param_counts.end() && first->content != key) {
+                                pc_it = function_param_counts.find(first->content);
+                            }
+                            if (pc_it == function_param_counts.end()) {
+                                const auto sep2 = key.find("::");
+                                if (sep2 != std::string::npos) {
+                                    pc_it = function_param_counts.find(key.substr(sep2 + 2));
                                 }
                             }
-                            auto pc_it = function_param_counts.find(first->content);
-                            if (pc_it != function_param_counts.end()) {
-                                int expected = pc_it->second;
-                                if (expected == -1) {
-                                    // variadic: check minimum required args
-                                    auto min_it = function_min_param_counts.find(first->content);
-                                    if (min_it != function_min_param_counts.end() && actual_args < min_it->second) {
-                                        errors.emplace_back("Function '" + first->content + "' expects at least " + std::to_string(min_it->second) + " arguments, but " + std::to_string(actual_args) + " were provided");
-                                    }
+                            if (pc_it == function_param_counts.end()) {
+                                // nothing further is known about this callee
+                            }
+                            else if (pc_it->second == -1) {
+                                auto min_it = function_min_param_counts.find(key);
+                                if (min_it == function_min_param_counts.end()) {
+                                    min_it = function_min_param_counts.find(pc_it->first);
                                 }
-                                else if (actual_args != expected) {
-                                    errors.emplace_back("Function '" + first->content + "' expects " + std::to_string(expected) + " arguments, but " + std::to_string(actual_args) + " were provided");
+                                if (min_it != function_min_param_counts.end() && actual_args < min_it->second) {
+                                    report("Function '" + first->content + "' expects at least " + std::to_string(min_it->second) + " arguments, but " + std::to_string(actual_args) + " were provided");
                                 }
-                                else if (auto pt = function_param_types.find(first->content); pt != function_param_types.end() && pt->second.size() == static_cast<std::size_t>(actual_args)) {
-                                    for (std::size_t i = 0; i < pt->second.size(); ++i) {
-                                        const auto& arg = node->get_children().at(i + 1);
-                                        if (arg->get_type() != cst_type::functionargument)
-                                            continue;
-                                        // `@x` explicitly passes by reference, the parameter type is the pointee
-                                        if (std::any_of(arg->get_children().begin(), arg->get_children().end(), [](const auto& n) { return n->get_type() == cst_type::reference; }))
-                                            continue;
-                                        if (const auto t = infer_type_rpn(to_raw(arg->get_children())); !assignable(pt->second[i], t))
-                                            errors.emplace_back("Type mismatch: cannot pass '" + t + "' as argument " + std::to_string(i + 1) + " of '" + first->content + "' (expects '" + pt->second[i] + "')");
-                                    }
+                                else {
+                                    check_printf_format(pc_it->first, node);
+                                }
+                            }
+                            else if (actual_args != pc_it->second) {
+                                report("Function '" + first->content + "' expects " + std::to_string(pc_it->second) + " arguments, but " + std::to_string(actual_args) + " were provided");
+                            }
+                            else if (auto pt = function_param_types.find(key); pt != function_param_types.end() && pt->second.size() == static_cast<std::size_t>(actual_args)) {
+                                for (std::size_t j = 0; j < pt->second.size(); ++j) {
+                                    const auto& arg = node->get_children().at(j + 1);
+                                    if (arg->get_type() != cst_type::functionargument)
+                                        continue;
+                                    // `@x` explicitly passes by reference, the parameter type is the pointee
+                                    if (std::any_of(arg->get_children().begin(), arg->get_children().end(), [](const auto& n) { return n->get_type() == cst_type::reference; }))
+                                        continue;
+                                    if (const auto t = infer_type_rpn(to_raw(arg->get_children())); !assignable(pt->second[j], t))
+                                        report("Type mismatch: cannot pass '" + t + "' as argument " + std::to_string(j + 1) + " of '" + first->content + "' (expects '" + pt->second[j] + "')");
                                 }
                             }
                         }
@@ -868,7 +933,7 @@ namespace occult {
                     const auto& base = node->get_children().front();
                     if (base->get_type() == cst_type::identifier) {
                         if (!is_declared(base->content)) {
-                            errors.emplace_back("Use of undeclared variable '" + base->content + "'");
+                            report("Use of undeclared variable '" + base->content + "'");
                         }
                         note_members(node);
                     }
@@ -893,7 +958,7 @@ namespace occult {
                     const auto& first = node->get_children().front();
                     if (first->get_type() == cst_type::identifier) {
                         if (!is_declared(first->content)) {
-                            errors.emplace_back("Use of undeclared array '" + first->content + "'");
+                            report("Use of undeclared array '" + first->content + "'");
                         }
                         note_use(first.get());
                     }
@@ -906,7 +971,7 @@ namespace occult {
                     const auto& child = node->get_children().at(i);
                     if (child->get_type() == cst_type::unary_minus_operator) {
                         if (i + 1 < node->get_children().size() && node->get_children().at(i + 1)->get_type() == cst_type::number_literal) {
-                            errors.emplace_back("Negative array index is not allowed", lint_error::severity::warning);
+                            report("Negative array index is not allowed", lint_error::severity::warning);
                         }
                     }
                     lint_expr(child.get());
@@ -932,15 +997,331 @@ namespace occult {
         return r;
     }
 
-    // directional: char widens to any integer, nothing else converts to char
     bool linter::assignable(const std::string& to, const std::string& from) const {
         static const std::unordered_set<std::string> ints = {"int8", "int16", "int32", "int64", "uint8", "uint16", "uint32", "uint64"};
+        if (to == "char")
+            return from == "char";
         return types_compatible(to, from) || (from == "char" && ints.count(to));
+    }
+
+    std::string linter::array_name_of(cst* array_node) {
+        for (const auto& child : array_node->get_children()) {
+            if (!is_type_node(child->get_type()) || child->get_children().empty()) {
+                continue;
+            }
+            const auto& id = child->get_children().front();
+            if (id->get_type() == cst_type::identifier) {
+                return id->content;
+            }
+        }
+        return "array";
+    }
+
+    void linter::check_array_initializer_count(cst* array_node) {
+        cst* body = nullptr;
+        for (const auto& child : array_node->get_children()) {
+            if (child->get_type() == cst_type::arraybody) {
+                body = child.get();
+            }
+        }
+        if (body == nullptr) {
+            return; // no initializer: nothing to count
+        }
+
+        cst* dims = nullptr;
+        for (const auto& child : array_node->get_children()) {
+            if (child->get_type() == cst_type::dimensions_count) {
+                dims = child.get();
+            }
+        }
+        if (dims == nullptr || dims->get_children().size() != 1) {
+            return; // only one-dimensional initializers are counted
+        }
+
+        std::uint64_t declared = 0;
+        try {
+            declared = std::stoull(dims->get_children().front()->content);
+        }
+        catch (...) {
+            return;
+        }
+
+        const std::size_t given = body->get_children().size();
+        if (given > declared) {
+            report("Array '" + array_name_of(array_node) + "' is declared with " + std::to_string(declared) +
+                       " element" + (declared == 1 ? "" : "s") + " and the initializer gives " + std::to_string(given) +
+                       "; the last " + std::to_string(given - declared) + " value" +
+                       ((given - declared) == 1 ? " is" : "s are") + " not stored");
+        }
     }
 
     void linter::check_assignment_type(const std::string& var, const std::string& decl_type, const std::string& rhs_type) {
         if (!assignable(decl_type, rhs_type)) {
-            errors.emplace_back("Type mismatch: cannot assign '" + rhs_type + "' to variable '" + var + "' of type '" + decl_type + "'");
+            report("Type mismatch: cannot assign '" + rhs_type + "' to variable '" + var + "' of type '" + decl_type + "'");
+        }
+    }
+
+    static int printf_format_slot(const std::string& name) {
+        if (name == "printf")                       return 0;
+        if (name == "fprintf" ||
+            name == "sprintf")                      return 1;
+        if (name == "snprintf")                     return 2;
+        return -1;
+    }
+
+    // A conversion in a format string: the letter, and whether a `*` asked for
+    // the width or the precision to come from an argument of its own.
+    struct printf_conversion {
+        char spec;
+        bool star;
+    };
+
+    static std::string printf_type_word(const std::string& t) {
+        if (t == "<number>") return "a plain number";
+        if (t == "<float>")  return "a decimal number";
+        if (t == "<str>")    return "a text";
+        if (t == "<null>")   return "a nil pointer";
+        if (t == "char")     return "a character";
+        if (t == "str")      return "a text";
+        return "a value of type '" + t + "'";
+    }
+
+    static std::string printf_format_echo(const std::string& fmt) {
+        static const char* hex = "0123456789abcdef";
+        std::string out;
+        for (const char ch : fmt) {
+            const unsigned char u = static_cast<unsigned char>(ch);
+            if (ch == '\n')      out += "\\n";
+            else if (ch == '\t') out += "\\t";
+            else if (ch == '\r') out += "\\r";
+            else if (u < 0x20 || u == 0x7F) {
+                out += "\\x";
+                out += hex[(u >> 4) & 0xF];
+                out += hex[u & 0xF];
+            }
+            else
+                out += ch;
+        }
+        return out;
+    }
+
+    void linter::check_printf_format(const std::string& key, cst* call_node) {
+        if (!call_node)
+            return;
+
+        // A registered name can carry a module (`std::printf`).  The family is
+        // the name after the last `::`.
+        std::string name = key;
+        if (auto sep = name.rfind("::"); sep != std::string::npos)
+            name = name.substr(sep + 2);
+
+        const int slot = printf_format_slot(name);
+        if (slot < 0)
+            return;
+
+        const auto& kids = call_node->get_children();
+        std::vector<cst*> args;
+        for (std::size_t i = 1; i < kids.size(); ++i) {
+            if (kids[i] && kids[i]->get_type() == cst_type::functionargument)
+                args.push_back(kids[i].get());
+        }
+        if (args.size() <= static_cast<std::size_t>(slot))
+            return;
+
+        const auto& fmt_arg = args[static_cast<std::size_t>(slot)];
+        if (!fmt_arg || fmt_arg->get_children().size() != 1)
+            return;
+        const auto& lit = fmt_arg->get_children().front();
+        if (!lit || lit->get_type() != cst_type::stringliteral)
+            return;
+        const std::string fmt = lit->content;
+        const std::string esc = printf_format_echo(fmt);   // the format, fit to print in a message
+
+        const bool libc_dialect = extern_function_names.count(key) > 0 ||
+                                  extern_function_names.count(name) > 0;
+
+        std::vector<printf_conversion> convs;
+        std::string problem;
+        bool unreadable = false;
+        for (std::size_t i = 0; i < fmt.size(); ++i) {
+            if (fmt[i] != '%')
+                continue;
+
+            std::size_t j = i + 1;
+            if (j >= fmt.size()) {
+                problem = "the format ends with a '%' that has no conversion after it";
+                break;
+            }
+            if (fmt[j] == '%') {          // "%%" is a literal percent sign
+                i = j;
+                continue;
+            }
+
+            bool star = false;
+            std::string flags;
+            bool precision = false;
+            bool length_mod = false;
+            while (j < fmt.size() && (fmt[j] == '-' || fmt[j] == '+' || fmt[j] == ' ' ||
+                                      fmt[j] == '#' || fmt[j] == '0' || fmt[j] == '\'')) {
+                flags.push_back(fmt[j]);
+                j++;
+            }
+            while (j < fmt.size() && std::isdigit(static_cast<unsigned char>(fmt[j]))) {
+                j++;
+            }
+            if (j < fmt.size() && fmt[j] == '*') { star = true; j++; }
+            if (j < fmt.size() && fmt[j] == '.') {
+                precision = true;
+                j++;
+                while (j < fmt.size() && std::isdigit(static_cast<unsigned char>(fmt[j])))
+                    j++;
+                if (j < fmt.size() && fmt[j] == '*') { star = true; j++; }
+            }
+            while (j < fmt.size() && (fmt[j] == 'h' || fmt[j] == 'l' || fmt[j] == 'L' ||
+                                      fmt[j] == 'q' || fmt[j] == 'z' || fmt[j] == 'j' ||
+                                      fmt[j] == 't')) {
+                length_mod = true;
+                j++;
+            }
+
+            if (j >= fmt.size()) {
+                problem = "the format ends in the middle of a conversion";
+                break;
+            }
+
+            const char spec = fmt[j];
+            static const std::string known = "diuoxXfFeEgGaAcspnm";
+            if (known.find(spec) == std::string::npos) {
+                problem = "'" + std::string("%") + spec + "' is not a conversion " + name + " knows";
+                unreadable = true;
+                i = j;
+                continue;                 // keep scanning; do not count it
+            }
+            if (!libc_dialect) {
+                static const std::string occ_specs = "diuoxpscf";
+                const bool spec_known = occ_specs.find(spec) != std::string::npos;
+                const bool prec_allowed = !precision || spec == 'f';
+                const bool flags_allowed = flags.find_first_not_of("-0") == std::string::npos;
+                if (!spec_known || !prec_allowed || !flags_allowed || star || length_mod) {
+                    report(name + ": \"" + printf_format_echo(fmt.substr(i, j - i + 1)) +
+                           "\" is not implemented by the Occult printf, which prints those characters "
+                           "as text and takes no argument for them (it knows %d %i %u %o %x %p %s %c %f, "
+                           "with the `-` and `0` flags and a numeric width)");
+                    unreadable = true;
+                    i = j;
+                    continue;             // it consumes nothing, so it is not counted
+                }
+            }
+
+            if (spec != 'm')              // %m prints strerror(errno): no argument
+                convs.push_back({ spec, star });
+            i = j;
+        }
+
+        if (!problem.empty())
+            report(name + ": " + problem + " in \"" + esc + "\"");
+
+        if (unreadable)
+            return;
+
+        std::size_t wanted = 0;
+        for (const auto& c : convs)
+            wanted += c.star ? 2 : 1;     // a `*` asks for the number itself, plus an argument
+
+        const std::size_t given = args.size() - static_cast<std::size_t>(slot) - 1;
+        if (wanted != given) {
+            report(name + ": the format \"" + esc + "\" wants " + std::to_string(wanted) +
+                   " argument" + (wanted == 1 ? "" : "s") + ", but " + std::to_string(given) +
+                   " " + (given == 1 ? "was" : "were") + " given");
+            // Skip the per-argument checks when the count is already wrong.
+            return;
+        }
+
+        static const std::unordered_set<std::string> narrow_ints =
+        { "int8", "int16", "int32", "uint8", "uint16", "uint32" };
+        const auto is_float = [](const std::string& t) { return t == "<float>" || t == "float32" || t == "float64"; };
+        const auto is_number = [](const std::string& t) { return t == "<number>" || t == "bool" || t == "char" ||
+                                                              t == "int8" || t == "int16" || t == "int32" || t == "int64" ||
+                                                              t == "uint8" || t == "uint16" || t == "uint32" || t == "uint64"; };
+        const auto is_pointer = [](const std::string& t) { return !t.empty() && t.back() == '*'; };
+        const auto is_text = [](const std::string& t) { return t == "<str>" || t == "str"; };
+        const auto is_address = [&](const std::string& t) {
+            return is_pointer(t) || is_text(t) || t == "<null>" ||
+                   t == "int64" || t == "uint64";
+        };
+
+        auto arg_type = [&](std::size_t index) -> std::string {
+            // `index` counts the arguments after the format string, from 0.
+            const std::size_t at = static_cast<std::size_t>(slot) + 1 + index;
+            if (at >= args.size() || !args[at])
+                return "";
+            return infer_type_rpn(to_raw(args[at]->get_children()));
+        };
+
+        std::size_t k = 0;
+        for (const auto& c : convs) {
+            if (c.star) {
+                // The width/precision that `*` asks for is an int, always.
+                if (const auto t = arg_type(k); !t.empty() && !is_number(t))
+                    report(name + ": '*' in \"" + esc + "\" wants a whole number for its width, not " + printf_type_word(t));
+                k++;
+            }
+
+            const std::string t = arg_type(k);
+            k++;
+            if (t.empty())
+                continue;             // type unknown
+
+            const std::string spec = std::string("%") + c.spec;
+            bool bad = false;
+            const char* want = "";
+            switch (c.spec) {
+            case 'd': case 'i':
+                want = "a whole number";
+                bad = is_float(t) || is_text(t) || is_pointer(t);
+                break;
+            case 'u': case 'o':
+                want = "a whole number";
+                bad = is_float(t) || is_text(t) || is_pointer(t);
+                break;   // `<null>` is a literal zero, which is a whole number
+            case 'x': case 'X':
+                want = "a whole number (an address prints as one, which is what %x is for)";
+                bad = is_float(t) || is_text(t);
+                break;
+            case 'c':
+                want = "a whole number, printed as one character";
+                bad = is_float(t) || is_text(t) || is_pointer(t);
+                break;
+            case 's':
+                if (libc_dialect) {
+                    want = "a text or a byte address (a plain number is read as an address, and crashes)";
+                    bad = is_float(t) || t == "char" || t == "<number>" || narrow_ints.count(t);
+                }
+                else {
+                    want = "a `string` (the Occult printf prints length-prefixed text; a bare address comes out empty)";
+                    bad = !is_text(t);
+                }
+                break;
+            case 'p':
+                // `%p` on a string prints its address.
+                want = "an address";
+                bad = is_float(t) || t == "char" || narrow_ints.count(t);
+                break;
+            case 'n':
+                want = "an address to write a count through";
+                bad = is_float(t) || is_text(t) || t == "char" || t == "<number>" || narrow_ints.count(t);
+                break;
+            case 'f': case 'F': case 'e': case 'E': case 'g': case 'G': case 'a': case 'A':
+                want = "a decimal number (f64 or f32)";
+                bad = is_number(t) || is_text(t) || is_address(t);
+                break;
+            default:
+                break;
+            }
+
+            if (bad)
+                report(name + ": '" + spec + "' wants " + std::string(want) + ", not " + printf_type_word(t) +
+                       " (format \"" + esc + "\")");
         }
     }
 
@@ -949,7 +1330,52 @@ namespace occult {
 
         for (const auto& c : block_node->get_children()) {
             const auto before = errors.size();
-            switch (c->get_type()) {
+            lint_stmt(c.get());
+            place_errors(before, c.get());
+        }
+
+        pop_scope();
+    }
+
+    // infer a condition's type and warn when it has no comparison
+    void linter::lint_condition(const std::vector<cst*>& cond) {
+        infer_type_rpn(cond);
+        for (auto* n : cond) {
+            switch (n->get_type()) {
+            case cst_type::equals_operator:
+            case cst_type::not_equals_operator:
+            case cst_type::greater_than_operator:
+            case cst_type::less_than_operator:
+            case cst_type::greater_than_or_equal_operator:
+            case cst_type::less_than_or_equal_operator:
+                return;
+            default:
+                break;
+            }
+        }
+        if (!cond.empty()) {
+            report("Conditions require an explicit binary comparison (==, !=, <, >, <=, >=)", lint_error::severity::warning);
+        }
+    }
+
+    // lint each child of `n` as a block or an expression
+    void linter::lint_children(cst* n) {
+        for (const auto& child : n->get_children()) {
+            if (child->get_type() == cst_type::block) {
+                lint_block(cst::cast_raw<cst_block>(child.get()));
+            }
+            else {
+                lint_expr(child.get());
+            }
+        }
+    }
+
+    void linter::lint_stmt(cst* c) {
+        if (!c->origin.empty()) {
+            location = c->origin;
+        }
+
+        switch (c->get_type()) {
 
             case cst_type::int8_datatype:
             case cst_type::int16_datatype:
@@ -963,38 +1389,9 @@ namespace occult {
             case cst_type::float64_datatype:
             case cst_type::string_datatype:
             case cst_type::bool_datatype:
-                {
-                    const std::string tname = type_name_of(c.get());
-                    if (!c->get_children().empty()) {
-                        const auto& id_node = c->get_children().front();
-                        if (id_node->get_type() == cst_type::identifier) {
-                            declare_var(id_node->content, tname, id_node.get());
-                            if (!c->fnptr_sig.empty()) {
-                                fnptr_vars[id_node->content] = c->fnptr_sig;
-                            }
-                            if (c->is_const) {
-                                const_variables.insert(id_node->content);
-                            }
-                            if (c->is_const && c->get_children().size() < 2) {
-                                errors.emplace_back("const variable '" + id_node->content + "' must be initialized at declaration");
-                            }
-                        }
-                        for (std::size_t i = 1; i < c->get_children().size(); ++i) {
-                            lint_expr(c->get_children().at(i).get());
-                        }
-                        if (c->get_children().size() >= 2) {
-                            const auto& assign = c->get_children().at(1);
-                            if (assign->get_type() == cst_type::assignment && !assign->get_children().empty()) {
-                                check_assignment_type(c->get_children().front()->content, tname, infer_type_rpn(to_raw(assign->get_children())));
-                            }
-                        }
-                    }
-                    break;
-                }
-
             case cst_type::structure:
                 {
-                    const std::string tname = type_name_of(c.get());
+                    const std::string tname = type_name_of(c);
                     if (!c->get_children().empty()) {
                         const auto& id_node = c->get_children().front();
                         if (id_node->get_type() == cst_type::identifier) {
@@ -1004,6 +1401,9 @@ namespace occult {
                             }
                             if (c->is_const) {
                                 const_variables.insert(id_node->content);
+                            }
+                            if (c->is_const && c->get_children().size() < 2 && c->get_type() != cst_type::structure) {
+                                report("const variable '" + id_node->content + "' must be initialized at declaration");
                             }
                         }
                         for (std::size_t i = 1; i < c->get_children().size(); ++i) {
@@ -1043,6 +1443,7 @@ namespace occult {
                         for (std::size_t i = 1; i < c->get_children().size(); ++i) {
                             lint_expr(c->get_children().at(i).get());
                         }
+                        check_array_initializer_count(c);
                     }
                     break;
                 }
@@ -1050,12 +1451,12 @@ namespace occult {
             case cst_type::identifier:
                 {
                     if (!is_declared(c->content)) {
-                        errors.emplace_back("Assignment to undeclared variable '" + c->content + "'");
+                        report("Assignment to undeclared variable '" + c->content + "'");
                     }
-                    else if (const_variables.count(c->content)) {
-                        errors.emplace_back("Cannot reassign to const variable '" + c->content + "'");
+                    if (const_variables.count(c->content)) {
+                        report("Cannot reassign to const variable '" + c->content + "'");
                     }
-                    note_use(c.get());
+                    note_use(c);
                     for (const auto& child : c->get_children()) {
                         lint_expr(child.get());
                     }
@@ -1069,14 +1470,14 @@ namespace occult {
                 }
 
             case cst_type::functioncall:
-                lint_expr(c.get());
+                lint_expr(c);
                 break;
 
             case cst_type::returnstmt:
-                lint_expr(c.get());
+                lint_expr(c);
                 if (!current_return_type.empty() && !c->get_children().empty()) {
                     if (const auto t = infer_type_rpn(to_raw(c->get_children())); !assignable(current_return_type, t))
-                        errors.emplace_back("Type mismatch: cannot return '" + t + "' from function returning '" + current_return_type + "'");
+                        report("Type mismatch: cannot return '" + t + "' from function returning '" + current_return_type + "'");
                 }
                 break;
 
@@ -1088,25 +1489,7 @@ namespace occult {
                             cond.push_back(child.get());
                         }
                     }
-                    infer_type_rpn(cond);
-
-                    // check for bare condition without comparison operator
-                    {
-                        bool has_comparison = false;
-                        for (auto* n : cond) {
-                            auto t = n->get_type();
-                            if (t == cst_type::equals_operator || t == cst_type::not_equals_operator || t == cst_type::greater_than_operator || t == cst_type::less_than_operator || t == cst_type::greater_than_or_equal_operator ||
-                                t == cst_type::less_than_or_equal_operator) {
-                                has_comparison = true;
-                                break;
-                            }
-                        }
-                        if (!has_comparison && !cond.empty()) {
-                            errors.emplace_back("Conditions require an explicit binary "
-                                                "comparison (==, !=, <, >, <=, >=)",
-                                                lint_error::severity::warning);
-                        }
-                    }
+                    lint_condition(cond);
 
                     for (const auto& child : c->get_children()) {
                         switch (child->get_type()) {
@@ -1114,14 +1497,7 @@ namespace occult {
                             lint_block(cst::cast_raw<cst_block>(child.get()));
                             break;
                         case cst_type::elsestmt:
-                            for (const auto& eb : child->get_children()) {
-                                if (eb->get_type() == cst_type::block) {
-                                    lint_block(cst::cast_raw<cst_block>(eb.get()));
-                                }
-                                else {
-                                    lint_expr(eb.get());
-                                }
-                            }
+                            lint_children(child.get());
                             break;
                         case cst_type::elseifstmt:
                             {
@@ -1131,34 +1507,9 @@ namespace occult {
                                         econd.push_back(eib.get());
                                     }
                                 }
-                                infer_type_rpn(econd);
+                                lint_condition(econd);
 
-                                // check for bare condition in else-if
-                                {
-                                    bool has_cmp = false;
-                                    for (auto* n : econd) {
-                                        auto t = n->get_type();
-                                        if (t == cst_type::equals_operator || t == cst_type::not_equals_operator || t == cst_type::greater_than_operator || t == cst_type::less_than_operator ||
-                                            t == cst_type::greater_than_or_equal_operator || t == cst_type::less_than_or_equal_operator) {
-                                            has_cmp = true;
-                                            break;
-                                        }
-                                    }
-                                    if (!has_cmp && !econd.empty()) {
-                                        errors.emplace_back("Conditions require an explicit binary "
-                                                            "comparison (==, !=, <, >, <=, >=)",
-                                                            lint_error::severity::warning);
-                                    }
-                                }
-
-                                for (const auto& eib : child->get_children()) {
-                                    if (eib->get_type() == cst_type::block) {
-                                        lint_block(cst::cast_raw<cst_block>(eib.get()));
-                                    }
-                                    else {
-                                        lint_expr(eib.get());
-                                    }
-                                }
+                                lint_children(child.get());
                                 break;
                             }
                         default:
@@ -1177,34 +1528,9 @@ namespace occult {
                             cond.push_back(child.get());
                         }
                     }
-                    infer_type_rpn(cond);
+                    lint_condition(cond);
 
-                    // check for bare condition without comparison operator
-                    {
-                        bool has_comparison = false;
-                        for (auto* n : cond) {
-                            auto t = n->get_type();
-                            if (t == cst_type::equals_operator || t == cst_type::not_equals_operator || t == cst_type::greater_than_operator || t == cst_type::less_than_operator || t == cst_type::greater_than_or_equal_operator ||
-                                t == cst_type::less_than_or_equal_operator) {
-                                has_comparison = true;
-                                break;
-                            }
-                        }
-                        if (!has_comparison && !cond.empty()) {
-                            errors.emplace_back("Conditions require an explicit binary "
-                                                "comparison (==, !=, <, >, <=, >=)",
-                                                lint_error::severity::warning);
-                        }
-                    }
-
-                    for (const auto& child : c->get_children()) {
-                        if (child->get_type() == cst_type::block) {
-                            lint_block(cst::cast_raw<cst_block>(child.get()));
-                        }
-                        else {
-                            lint_expr(child.get());
-                        }
-                    }
+                    lint_children(c);
                     break;
                 }
 
@@ -1226,7 +1552,7 @@ namespace occult {
                         if (is_type_node(init_node->get_type())) {
                             // check for float for-loop counter
                             if (init_node->get_type() == cst_type::float32_datatype || init_node->get_type() == cst_type::float64_datatype) {
-                                errors.emplace_back("Float types are not allowed as for-loop counter variables", lint_error::severity::error);
+                                report("Float types are not allowed as for-loop counter variables", lint_error::severity::error);
                             }
 
                             if (!init_node->get_children().empty()) {
@@ -1253,25 +1579,7 @@ namespace occult {
                             lint_block(cst::cast_raw<cst_block>(child.get()));
                         }
                         else if (child->get_type() == cst_type::forcondition) {
-                            infer_type_rpn(to_raw(child->get_children()));
-
-                            // check for bare condition in for-loop
-                            {
-                                bool has_comparison = false;
-                                for (const auto& gc : child->get_children()) {
-                                    auto t = gc->get_type();
-                                    if (t == cst_type::equals_operator || t == cst_type::not_equals_operator || t == cst_type::greater_than_operator || t == cst_type::less_than_operator || t == cst_type::greater_than_or_equal_operator ||
-                                        t == cst_type::less_than_or_equal_operator) {
-                                        has_comparison = true;
-                                        break;
-                                    }
-                                }
-                                if (!has_comparison && !child->get_children().empty()) {
-                                    errors.emplace_back("Conditions require an explicit binary "
-                                                        "comparison (==, !=, <, >, <=, >=)",
-                                                        lint_error::severity::warning);
-                                }
-                            }
+                            lint_condition(to_raw(child->get_children()));
 
                             for (const auto& gc : child->get_children()) {
                                 lint_expr(gc.get());
@@ -1290,25 +1598,17 @@ namespace occult {
             case cst_type::memberaccess:
             case cst_type::arrayaccess:
             case cst_type::dereference:
-                lint_expr(c.get());
+                lint_expr(c);
                 break;
 
             case cst_type::breakstmt:
             case cst_type::continuestmt:
                 break;
-
             case cst_type::switchstmt:
                 {
                     for (const auto& child : c->get_children()) {
                         if (child->get_type() == cst_type::casestmt) {
-                            for (const auto& cc : child->get_children()) {
-                                if (cc->get_type() == cst_type::block) {
-                                    lint_block(cst::cast_raw<cst_block>(cc.get()));
-                                }
-                                else {
-                                    lint_expr(cc.get());
-                                }
-                            }
+                            lint_children(child.get());
                         }
                         else if (child->get_type() == cst_type::defaultstmt) {
                             for (const auto& dc : child->get_children()) {
@@ -1324,13 +1624,98 @@ namespace occult {
                     break;
                 }
 
+            // ---- other statement forms ----
+
+            case cst_type::deferstmt:
+                for (const auto& child : c->get_children()) {
+                    if (child->get_type() == cst_type::block) {
+                        lint_block(cst::cast_raw<cst_block>(child.get()));
+                    }
+                }
+                break;
+
+            case cst_type::trystmt:
+                // children: the try body, then the catch clauses in source
+                // order, then finally.  Matched by type, as ir_gen does.
+                for (const auto& child : c->get_children()) {
+                    if (child->get_type() == cst_type::block) {
+                        lint_block(cst::cast_raw<cst_block>(child.get()));
+                    }
+                    else if (child->get_type() == cst_type::catchclause) {
+                        push_scope();
+                        if (child->type_id == 0 && !child->content.empty()) {
+                            declare_var(child->content, "int64");
+                        }
+                        for (const auto& cb : child->get_children()) {
+                            if (cb->get_type() == cst_type::block) {
+                                lint_block(cst::cast_raw<cst_block>(cb.get()));
+                            }
+                        }
+                        pop_scope();
+                    }
+                    else if (child->get_type() == cst_type::finallyblock) {
+                        for (const auto& fb : child->get_children()) {
+                            if (fb->get_type() == cst_type::block) {
+                                lint_block(cst::cast_raw<cst_block>(fb.get()));
+                            }
+                        }
+                    }
+                    else {
+                        lint_expr(child.get());
+                    }
+                }
+                break;
+
+            case cst_type::errorstmt:
+                lint_expr(c);
+                break;
+
+            case cst_type::labelstmt:
+                break;   // the name is gathered by collect_labels, before the walk
+
+            case cst_type::gotostmt:
+                if (!c->content.empty() && !function_labels.contains(c->content)) {
+                    report("goto targets label '" + c->content + "', which is not in this function");
+                }
+                break;
+
+            case cst_type::asm_code:
+            case cst_type::shellcode:
+                break;
+
+            case cst_type::type_alias:
+                // The parser expands type aliases at each use; this node has no children.
+                break;
+
+            case cst_type::root:
+                for (const auto& child : c->get_children()) {
+                    lint_stmt(child.get());
+                }
+                break;
+
+            case cst_type::function:
+                // A `fn` in a block: a nested function, an `extern fn`, and
+                // every function reached through the root above.
+                lint_function(cst::cast_raw<cst_function>(c));
+                break;
+
             default:
                 break;
             }
-            place_errors(before, c.get());
+    }
+
+    void linter::collect_labels(cst* node, std::unordered_set<std::string>& labels) {
+        if (!node) {
+            return;
         }
 
-        pop_scope();
+        if (node->get_type() == cst_type::labelstmt && !node->content.empty()) {
+            labels.insert(node->content);
+        }
+
+        for (const auto& c : node->get_children()) {
+            collect_labels(c.get(), labels);
+        }
     }
 
     void linter::lint_function(cst_function* func_node) {
@@ -1341,6 +1726,10 @@ namespace occult {
                 current_return_type = r->second;
         }
 
+        // A `goto` may target a label written below it, so the names are known
+        // before the body is walked.
+        function_labels.clear();
+        collect_labels(func_node, function_labels);
         for (const auto& c : func_node->get_children()) {
             switch (c->get_type()) {
             case cst_type::functionarguments:
@@ -1386,7 +1775,7 @@ namespace occult {
                                        c->get_children().front()->get_type() == cst_type::identifier &&
                                        (c->num_pointers > 0 || c->get_children().front()->content != c->content);
             if (is_struct_var && c->num_pointers == 0) {
-                errors.emplace_back("global '" + c->get_children().front()->content + "' of struct type '" + c->content + "' must be a pointer (" + c->content + "*)");
+                report("global '" + c->get_children().front()->content + "' of struct type '" + c->content + "' must be a pointer (" + c->content + "*)");
                 continue;
             }
             if (is_type_node(c->get_type()) || is_struct_var) {
@@ -1401,7 +1790,7 @@ namespace occult {
                         if (c->is_const) {
                             const_variables.insert(id_node->content);
                             if (c->get_children().size() < 2) {
-                                errors.emplace_back("const variable '" + id_node->content + "' must be initialized at declaration");
+                                report("const variable '" + id_node->content + "' must be initialized at declaration");
                             }
                         }
                     }

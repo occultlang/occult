@@ -33,6 +33,37 @@ namespace occult {
         {"int64", true}, {"int32", true}, {"int16", true}, {"int8", true}, {"uint64", false}, {"uint32", false}, {"uint16", false}, {"uint8", false}, {"bool", true}, {"char", true},
     };
 
+    // "fn(int64,fn(int64)int64)float64" -> params {int64, fn(int64)int64}, ret float64
+    // (ret is empty when the signature has no return type)
+    struct fnptr_parts {
+        std::vector<std::string> params;
+        std::string ret;
+    };
+
+    inline fnptr_parts split_fnptr_sig(const std::string& sig) {
+        fnptr_parts out;
+        std::size_t i = 3; // past "fn("
+        int depth = 0;
+        std::string cur;
+        for (; i < sig.size(); i++) {
+            const char c = sig[i];
+            if (c == '(') depth++;
+            if (c == ')') {
+                if (depth == 0) break;
+                depth--;
+            }
+            if (c == ',' && depth == 0) {
+                out.params.push_back(cur);
+                cur.clear();
+                continue;
+            }
+            cur += c;
+        }
+        if (!cur.empty()) out.params.push_back(cur);
+        if (i + 1 < sig.size()) out.ret = sig.substr(i + 1);
+        return out;
+    }
+
     class ir_gen { // conversion into a linear IR
         cst_root* root;
         int label_count;
@@ -81,6 +112,7 @@ namespace occult {
         void generate_common(ir_function& function, cst* c, std::string type, type_of_push type_push = type_of_push::normal);
 
         void generate_function_call(ir_function& function, cst* c, bool result_used = true);
+        std::size_t generate_fnptr_args(ir_function& function, cst* node, std::size_t first, const std::vector<std::string>& params);
         void generate_call_itself(ir_function& function, cst* c, bool result_used);
         void generate_try(ir_function& function, cst* try_node, std::string current_break_label, std::string current_loop_start);
         void emit_defers(ir_function& function);
@@ -102,13 +134,7 @@ namespace occult {
 
         void generate_return(ir_function& function, cst_returnstmt* return_node);
 
-        void generate_or_jump(ir_function& function, cst* comparison, const std::string& true_label, bool is_float_cmp = false);
-
-        void generate_and_jump(ir_function& function, cst* comparison, const std::string& false_label, bool is_float_cmp = false);
-
-        void generate_inverted_jump(ir_function& function, cst* comparison, const std::string& false_label, bool is_float_cmp = false);
-
-        void generate_normal_jump(ir_function& function, cst* comparison, const std::string& false_label, bool is_float_cmp = false);
+        void generate_compare_jump(ir_function& function, cst* comparison, const std::string& label, bool is_float_cmp, bool when_true, bool mirrored = false);
 
         void generate_condition(ir_function& function, cst* node, const std::string& false_label, const std::string& true_label);
 

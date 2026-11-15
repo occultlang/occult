@@ -43,19 +43,11 @@ namespace occult::x86_64 {
         std::string name;
         std::vector<struct_member_info> members;
         std::int32_t total_size{};
-        // the widest alignment any member needs, which is the struct's own
+        // a struct's alignment is the widest alignment of its members
         std::int32_t alignment{1};
-        // declared `extern struct Name;`: C owns the layout and never told us
+        // declared `extern struct Name;`: the layout is unknown
         bool opaque{};
 
-        std::int32_t get_member_offset(const std::string& member_name) const {
-            for (const auto& m : members) {
-                if (m.name == member_name) {
-                    return m.offset;
-                }
-            }
-            return -1;
-        }
     };
 
     static const std::unordered_map<std::string, std::string> cast_keyword_to_typename = {
@@ -237,8 +229,7 @@ namespace occult::x86_64 {
             template<typename RegT>
             void push(RegT reg) { register_stack.push_back(stack_entry{false, reg, 0}); }
 
-            // the two sides of the value stack are not interchangeable; says
-            // which way round, rather than letting std::get report an index
+            // names the expected register class in the error, instead of a bad std::get
             template<typename RegT>
             static std::string wrong_side() {
                 if constexpr (std::is_same_v<RegT, grp>) {
@@ -441,7 +432,7 @@ namespace occult::x86_64 {
         // passes in rdi for a return too big for registers; 0 when there is none
         std::int32_t sret_offset = 0;
 
-        // C's width and alignment for a type; an unknown name answers eight
+        // C size and alignment of a type; unknown names are 8 bytes
         static std::int32_t primitive_size(const std::string& t) {
             static const std::unordered_map<std::string, std::int32_t> m = {
                 {"int8", 1}, {"uint8", 1}, {"bool", 1}, {"char", 1},
@@ -460,7 +451,7 @@ namespace occult::x86_64 {
         }
 
         std::int32_t type_size(const std::string& t) const {
-            // a pointer or a reference is a machine word however it is spelled
+            // pointers and references are 8 bytes
             if (t.ends_with('*') || t.ends_with(kStructPtrSuffix) || t.ends_with("_reference")) {
                 return 8;
             }
@@ -527,7 +518,8 @@ namespace occult::x86_64 {
         }
 
         public:
-        std::unordered_map<std::uint64_t, std::string> string_literals;
+        // in creation order: the object writers and linkers lay strings out in this order
+        std::vector<std::pair<std::uint64_t, std::string>> string_literals;
         std::vector<std::pair<std::size_t, std::uint64_t>> string_relocs;
         std::vector<std::pair<std::size_t, std::int32_t>> global_relocs; // (imm64 code offset, global offset)
         std::int32_t globals_size() const { return static_cast<std::int32_t>(global_offsets.size()) * 8; }
@@ -581,7 +573,7 @@ namespace occult::x86_64 {
                 auto literal_ptr = buf.get() + header_size;
                 std::uint64_t host_addr = reinterpret_cast<std::uint64_t>(literal_ptr);
 
-                string_literals[host_addr] = str;
+                string_literals.emplace_back(host_addr, str);
                 literal_pool.push_back(std::move(buf));
 
                 auto reg = reg_alloc.allocate<grp>();
@@ -980,7 +972,7 @@ namespace occult::x86_64 {
                     auto src = reg_alloc.pop<simd128>();
                     auto dst = reg_alloc.allocate<grp>();
                     w->emit_movq(dst, src);
-                    // an f32 is four bytes; the four above it are whatever was there
+                    // an f32 is four bytes: clear the upper half
                     if (source_type == "float32") {
                         w->emit_mov(as_32(dst), as_32(dst));
                     }
@@ -1051,60 +1043,42 @@ namespace occult::x86_64 {
             }
         }
 
+        // pop two operands, run `emit(lhs, rhs)` and push lhs as the result
+        template <typename R, typename Emit>
+        void binop(register_allocator& reg_alloc, Emit emit) {
+            auto rhs = reg_alloc.pop<R>();
+            auto lhs = reg_alloc.pop<R>();
+            emit(lhs, rhs);
+            reg_alloc.release<R>(rhs);
+            reg_alloc.push<R>(lhs);
+        }
+
+        // mul/div: move lhs into rax and keep rhs out of rax and rdx
+        void into_rax(register_allocator& reg_alloc, grp lhs, grp& rhs) {
+            if (rhs == rax || rhs == rdx) {
+                grp tmp = reg_alloc.allocate<grp>({rax, rdx});
+                w->emit_mov(tmp, rhs);
+                reg_alloc.release<grp>(rhs);
+                rhs = tmp;
+            }
+
+            if (lhs != rax) {
+                reg_alloc.force_evict(rax);
+                reg_alloc.take<grp>(rax);
+                w->emit_mov(rax, lhs);
+                reg_alloc.release<grp>(lhs);
+            }
+        }
+
         void handle_arith(register_allocator& reg_alloc, ir_instr& instr) {
             switch (instr.op) {
-                case ir_opcode::op_add: {
-                    auto rhs = reg_alloc.pop<grp>();
-                    auto lhs = reg_alloc.pop<grp>();
-                    w->emit_add(lhs, rhs);
-                    reg_alloc.release<grp>(rhs);
-                    reg_alloc.push<grp>(lhs);
-                    break;
-                }
-                case ir_opcode::op_sub: {
-                    auto rhs = reg_alloc.pop<grp>();
-                    auto lhs = reg_alloc.pop<grp>();
-                    w->emit_sub(lhs, rhs);
-                    reg_alloc.release<grp>(rhs);
-                    reg_alloc.push<grp>(lhs);
-                    break;
-                }
-                case ir_opcode::op_bitwise_and: {
-                    auto rhs = reg_alloc.pop<grp>();
-                    auto lhs = reg_alloc.pop<grp>();
-                    w->emit_and(lhs, rhs);
-                    reg_alloc.release<grp>(rhs);
-                    reg_alloc.push<grp>(lhs);
-                    break;
-                }
-                case ir_opcode::op_bitwise_or: {
-                    auto rhs = reg_alloc.pop<grp>();
-                    auto lhs = reg_alloc.pop<grp>();
-                    w->emit_or(lhs, rhs);
-                    reg_alloc.release<grp>(rhs);
-                    reg_alloc.push<grp>(lhs);
-                    break;
-                }
-                case ir_opcode::op_bitwise_xor: {
-                    auto rhs = reg_alloc.pop<grp>();
-                    auto lhs = reg_alloc.pop<grp>();
-                    w->emit_xor(lhs, rhs);
-                    reg_alloc.release<grp>(rhs);
-                    reg_alloc.push<grp>(lhs);
-                    break;
-                }
-                case ir_opcode::op_negate: {
-                    auto r = reg_alloc.pop<grp>();
-                    w->emit_neg(r);
-                    reg_alloc.push<grp>(r);
-                    break;
-                }
-                case ir_opcode::op_bitwise_not: {
-                    auto r = reg_alloc.pop<grp>();
-                    w->emit_not(r);
-                    reg_alloc.push<grp>(r);
-                    break;
-                }
+                case ir_opcode::op_add: binop<grp>(reg_alloc, [&](grp l, grp r) { w->emit_add(l, r); }); break;
+                case ir_opcode::op_sub: binop<grp>(reg_alloc, [&](grp l, grp r) { w->emit_sub(l, r); }); break;
+                case ir_opcode::op_bitwise_and: binop<grp>(reg_alloc, [&](grp l, grp r) { w->emit_and(l, r); }); break;
+                case ir_opcode::op_bitwise_or: binop<grp>(reg_alloc, [&](grp l, grp r) { w->emit_or(l, r); }); break;
+                case ir_opcode::op_bitwise_xor: binop<grp>(reg_alloc, [&](grp l, grp r) { w->emit_xor(l, r); }); break;
+                case ir_opcode::op_negate: { auto r = reg_alloc.pop<grp>(); w->emit_neg(r); reg_alloc.push<grp>(r); break; }
+                case ir_opcode::op_bitwise_not: { auto r = reg_alloc.pop<grp>(); w->emit_not(r); reg_alloc.push<grp>(r); break; }
 
                 case ir_opcode::op_bitwise_lshift:
                 case ir_opcode::op_bitwise_rshift:
@@ -1140,19 +1114,7 @@ namespace occult::x86_64 {
                     auto rhs = reg_alloc.pop<grp>();
                     auto lhs = reg_alloc.pop<grp>();
 
-                    if (rhs == rax || rhs == rdx) {
-                        grp tmp = reg_alloc.allocate<grp>({rax, rdx});
-                        w->emit_mov(tmp, rhs);
-                        reg_alloc.release<grp>(rhs);
-                        rhs = tmp;
-                    }
-
-                    if (lhs != rax) {
-                        reg_alloc.force_evict(rax);
-                        reg_alloc.take<grp>(rax);
-                        w->emit_mov(rax, lhs);
-                        reg_alloc.release<grp>(lhs);
-                    }
+                    into_rax(reg_alloc, lhs, rhs);
 
                     reg_alloc.force_evict(rdx);
 
@@ -1172,19 +1134,7 @@ namespace occult::x86_64 {
                     auto rhs = reg_alloc.pop<grp>();
                     auto lhs = reg_alloc.pop<grp>();
 
-                    if (rhs == rax || rhs == rdx) {
-                        grp tmp = reg_alloc.allocate<grp>({rax, rdx});
-                        w->emit_mov(tmp, rhs);
-                        reg_alloc.release<grp>(rhs);
-                        rhs = tmp;
-                    }
-
-                    if (lhs != rax) {
-                        reg_alloc.force_evict(rax);
-                        reg_alloc.take<grp>(rax);
-                        w->emit_mov(rax, lhs);
-                        reg_alloc.release<grp>(lhs);
-                    }
+                    into_rax(reg_alloc, lhs, rhs);
 
                     reg_alloc.force_evict(rdx);
                     if (!reg_alloc.check(rdx)) {
@@ -1212,87 +1162,15 @@ namespace occult::x86_64 {
 
         void handle_arith_float(register_allocator& reg_alloc, ir_instr& instr) {
             switch (instr.op) {
-                case ir_opcode::op_addf32: {
-                    auto rhs = reg_alloc.pop<simd128>();
-                    auto lhs = reg_alloc.pop<simd128>();
-                    w->emit_addss(lhs, rhs);
-                    reg_alloc.release<simd128>(rhs);
-                    reg_alloc.push<simd128>(lhs);
-                    break;
-                }
-                case ir_opcode::op_addf64: {
-                    auto rhs = reg_alloc.pop<simd128>();
-                    auto lhs = reg_alloc.pop<simd128>();
-                    w->emit_addsd(lhs, rhs);
-                    reg_alloc.release<simd128>(rhs);
-                    reg_alloc.push<simd128>(lhs);
-                    break;
-                }
-                case ir_opcode::op_subf32: {
-                    auto rhs = reg_alloc.pop<simd128>();
-                    auto lhs = reg_alloc.pop<simd128>();
-                    w->emit_subss(lhs, rhs);
-                    reg_alloc.release<simd128>(rhs);
-                    reg_alloc.push<simd128>(lhs);
-                    break;
-                }
-                case ir_opcode::op_subf64: {
-                    auto rhs = reg_alloc.pop<simd128>();
-                    auto lhs = reg_alloc.pop<simd128>();
-                    w->emit_subsd(lhs, rhs);
-                    reg_alloc.release<simd128>(rhs);
-                    reg_alloc.push<simd128>(lhs);
-                    break;
-                }
-                case ir_opcode::op_mulf32: {
-                    auto rhs = reg_alloc.pop<simd128>();
-                    auto lhs = reg_alloc.pop<simd128>();
-                    w->emit_mulss(lhs, rhs);
-                    reg_alloc.release<simd128>(rhs);
-                    reg_alloc.push<simd128>(lhs);
-                    break;
-                }
-                case ir_opcode::op_mulf64: {
-                    auto rhs = reg_alloc.pop<simd128>();
-                    auto lhs = reg_alloc.pop<simd128>();
-                    w->emit_mulsd(lhs, rhs);
-                    reg_alloc.release<simd128>(rhs);
-                    reg_alloc.push<simd128>(lhs);
-                    break;
-                }
-                case ir_opcode::op_divf32: {
-                    auto rhs = reg_alloc.pop<simd128>();
-                    auto lhs = reg_alloc.pop<simd128>();
-                    w->emit_divss(lhs, rhs);
-                    reg_alloc.release<simd128>(rhs);
-                    reg_alloc.push<simd128>(lhs);
-                    break;
-                }
-                case ir_opcode::op_divf64: {
-                    auto rhs = reg_alloc.pop<simd128>();
-                    auto lhs = reg_alloc.pop<simd128>();
-                    w->emit_divsd(lhs, rhs);
-                    reg_alloc.release<simd128>(rhs);
-                    reg_alloc.push<simd128>(lhs);
-                    break;
-                }
-                case ir_opcode::op_modf32: {
-                    auto rhs = reg_alloc.pop<simd128>();
-                    auto lhs = reg_alloc.pop<simd128>();
-                    auto tmp1 = reg_alloc.allocate<simd128>();
-                    auto tmp2 = reg_alloc.allocate<simd128>();
-                    auto tmp_gpr = reg_alloc.allocate<grp>();
-
-                    w->emit_fmod_float(lhs, lhs, rhs, tmp1, tmp2, tmp_gpr);
-
-                    reg_alloc.release<simd128>(rhs);
-                    reg_alloc.release<simd128>(tmp1);
-                    reg_alloc.release<simd128>(tmp2);
-                    reg_alloc.release<grp>(tmp_gpr);
-                    reg_alloc.push<simd128>(lhs);
-
-                    break;
-                }
+                case ir_opcode::op_addf32: binop<simd128>(reg_alloc, [&](simd128 l, simd128 r) { w->emit_addss(l, r); }); break;
+                case ir_opcode::op_addf64: binop<simd128>(reg_alloc, [&](simd128 l, simd128 r) { w->emit_addsd(l, r); }); break;
+                case ir_opcode::op_subf32: binop<simd128>(reg_alloc, [&](simd128 l, simd128 r) { w->emit_subss(l, r); }); break;
+                case ir_opcode::op_subf64: binop<simd128>(reg_alloc, [&](simd128 l, simd128 r) { w->emit_subsd(l, r); }); break;
+                case ir_opcode::op_mulf32: binop<simd128>(reg_alloc, [&](simd128 l, simd128 r) { w->emit_mulss(l, r); }); break;
+                case ir_opcode::op_mulf64: binop<simd128>(reg_alloc, [&](simd128 l, simd128 r) { w->emit_mulsd(l, r); }); break;
+                case ir_opcode::op_divf32: binop<simd128>(reg_alloc, [&](simd128 l, simd128 r) { w->emit_divss(l, r); }); break;
+                case ir_opcode::op_divf64: binop<simd128>(reg_alloc, [&](simd128 l, simd128 r) { w->emit_divsd(l, r); }); break;
+                case ir_opcode::op_modf32:
                 case ir_opcode::op_modf64: {
                     auto rhs = reg_alloc.pop<simd128>();
                     auto lhs = reg_alloc.pop<simd128>();
@@ -1300,7 +1178,8 @@ namespace occult::x86_64 {
                     auto tmp2 = reg_alloc.allocate<simd128>();
                     auto tmp_gpr = reg_alloc.allocate<grp>();
 
-                    w->emit_fmod_double(lhs, lhs, rhs, tmp1, tmp2, tmp_gpr);
+                    if (instr.op == ir_opcode::op_modf32) w->emit_fmod_float(lhs, lhs, rhs, tmp1, tmp2, tmp_gpr);
+                    else                                  w->emit_fmod_double(lhs, lhs, rhs, tmp1, tmp2, tmp_gpr);
 
                     reg_alloc.release<simd128>(rhs);
                     reg_alloc.release<simd128>(tmp1);
@@ -1310,20 +1189,13 @@ namespace occult::x86_64 {
 
                     break;
                 }
-                case ir_opcode::op_negatef32: {
-                    auto val = reg_alloc.pop<simd128>();
-                    auto zero = reg_alloc.allocate<simd128>();
-                    w->emit_xorps(zero, zero);
-                    w->emit_subss(zero, val);
-                    reg_alloc.release<simd128>(val);
-                    reg_alloc.push<simd128>(zero);
-                    break;
-                }
+                case ir_opcode::op_negatef32:
                 case ir_opcode::op_negatef64: {
                     auto val = reg_alloc.pop<simd128>();
                     auto zero = reg_alloc.allocate<simd128>();
                     w->emit_xorps(zero, zero);
-                    w->emit_subsd(zero, val);
+                    if (instr.op == ir_opcode::op_negatef32) w->emit_subss(zero, val);
+                    else                                     w->emit_subsd(zero, val);
                     reg_alloc.release<simd128>(val);
                     reg_alloc.push<simd128>(zero);
                     break;
@@ -1432,7 +1304,7 @@ namespace occult::x86_64 {
             // larger goes on the stack and takes stack_slots of it
             std::int32_t struct_size = 0; // 0: not a struct
             bool two_parts = false;
-            std::variant<grp, simd128> reg2;
+            std::variant<grp, simd128> reg2 = {}; // default-init silences -Wmissing-field-initializers at the brace-init sites below
             std::size_t stack_slots = 1;
         };
 
@@ -1440,7 +1312,7 @@ namespace occult::x86_64 {
                                std::vector<bool>& sse) const {
             auto it = struct_layouts.find(type);
             if (it == struct_layouts.end()) {
-                // a scalar covers SSE only if it is itself a float
+                // a scalar is SSE class only if it is a float
                 const bool is_float = (type == "float32" || type == "float64");
                 const std::int32_t size = type_size(type);
                 for (std::int32_t at = base; at < base + size; at++) {
@@ -1671,29 +1543,6 @@ namespace occult::x86_64 {
             throw std::runtime_error("Call to \"" + name + "\" has unknown arity");
         }
 
-        // "fn(int64,fn(int64)int64)float64" -> params {int64, fn(int64)int64}, ret float64
-        static void split_fnptr_sig(const std::string& sig, std::vector<std::string>& params, std::string& ret) {
-            std::size_t i = 3; // past "fn("
-            int depth = 0;
-            std::string cur;
-            for (; i < sig.size(); i++) {
-                const char c = sig[i];
-                if (c == '(') depth++;
-                if (c == ')') {
-                    if (depth == 0) break;
-                    depth--;
-                }
-                if (c == ',' && depth == 0) {
-                    params.push_back(cur);
-                    cur.clear();
-                    continue;
-                }
-                cur += c;
-            }
-            if (!cur.empty()) params.push_back(cur);
-            ret = (i + 1 < sig.size()) ? sig.substr(i + 1) : "int64";
-        }
-
         void handle_call(register_allocator& reg_alloc, ir_instr& instr, std::int32_t* totalsizes = nullptr) {
             const bool indirect = (instr.op == ir_opcode::op_call_indirect);
             std::string name;
@@ -1702,7 +1551,9 @@ namespace occult::x86_64 {
             std::size_t arg_count;
 
             if (indirect) {
-                split_fnptr_sig(std::get<std::string>(instr.operand), ind_params, ind_ret);
+                auto parts = split_fnptr_sig(std::get<std::string>(instr.operand));
+                ind_params = std::move(parts.params);
+                ind_ret = parts.ret.empty() ? "int64" : parts.ret;
                 arg_count = ind_params.size();
             }
             else {
@@ -1769,7 +1620,7 @@ namespace occult::x86_64 {
                 }
             }
 
-            // what the callee returns decides whether rdi is already spoken for
+            // the return type decides whether rdi holds a hidden return pointer
             std::string call_ret;
             if (indirect) {
                 call_ret = ind_ret;
@@ -1807,7 +1658,7 @@ namespace occult::x86_64 {
                     w->emit_push(mem{rbp, args[*it].offset});
                     continue;
                 }
-                // the bytes themselves, highest eightbyte first
+                // push the struct's bytes, highest eightbyte first
                 w->emit_mov(rax, mem{rbp, args[*it].offset});
                 for (std::size_t e = loc.stack_slots; e-- > 0;) {
                     w->emit_push(mem{rax, static_cast<std::int32_t>(e * 8)});
@@ -1972,7 +1823,7 @@ namespace occult::x86_64 {
         }
         private:
 
-        // an extern fn has no address until a linker gives it one
+        // an extern fn's address is filled in by the linker
         std::string extern_undefined(const std::string& name, const char* what) const {
             if (extern_functions.count(name)) {
                 return std::string(what) + " \"" + name + "\" is extern; build an object file (-c) and link it";
@@ -2178,6 +2029,39 @@ namespace occult::x86_64 {
             for (int i = 0; i < 4; ++i) {
                 code[location + offset_start + i] = static_cast<std::uint8_t>((offset >> (i * 8)) & 0xFF);
             }
+        }
+
+        // A declared local array reads as zero before anything is stored
+        void zero_array_storage(register_allocator& reg_alloc,
+                                const std::unordered_map<std::string, std::int64_t>& local_variable_map,
+                                const std::unordered_map<std::string, array_metadata>& local_array_metadata,
+                                const std::string& name) {
+            auto var_it = local_variable_map.find(name);
+            auto meta_it = local_array_metadata.find(name);
+            if (var_it == local_variable_map.end() || meta_it == local_array_metadata.end()) {
+                return;
+            }
+
+            const std::int32_t base_offset = static_cast<std::int32_t>(var_it->second);
+            const std::int32_t total_mem = meta_it->second.total_size;
+
+            auto layout_it = struct_layouts.find(meta_it->second.type);
+            if (layout_it != struct_layouts.end() && !layout_it->second.opaque) {
+                return;
+            }
+
+            const std::int32_t elem_size = type_size(meta_it->second.type);
+            const std::int32_t width = elem_size > 0 ? elem_size : 8;
+
+            auto zero = reg_alloc.allocate<grp>();
+            w->emit_mov(zero, static_cast<std::uint64_t>(0));
+            for (std::int32_t off = 0; off < total_mem; off += width) {
+                if (width == 1)      w->emit_mov(mem{as_8(rbp), base_offset + off}, as_8(zero));
+                else if (width == 2) w->emit_mov(mem{as_16(rbp), base_offset + off}, as_16(zero));
+                else if (width == 4) w->emit_mov(mem{as_32(rbp), base_offset + off}, as_32(zero));
+                else                 w->emit_mov(mem{rbp, base_offset + off}, zero);
+            }
+            reg_alloc.release<grp>(zero);
         }
 
         void handle_array_decl(ir_function& func, std::size_t& i, ir_instr& instr,
@@ -2699,14 +2583,14 @@ namespace occult::x86_64 {
 
             bool member_is_nested_struct = struct_layouts.contains(member_type_name);
 
-            // a nested struct is only ever an address, so the two cases are one
+            // a nested struct is always an address, so both cases are the same
             if (member_is_nested_struct || address_only) {
                 w->emit_lea(base, mem{base, member_offset});
                 reg_alloc.push<grp>(base);
             }
             else if (member_type_name == "float32" || member_type_name == "float64") {
                 auto simd_reg = reg_alloc.allocate<simd128>();
-                // an f32 member is four bytes of float, not a double to narrow
+                // an f32 member is stored as four bytes, not narrowed from a double
                 if (member_type_name == "float32") w->emit_movss(simd_reg, mem{base, member_offset});
                 else                               w->emit_movsd(simd_reg, mem{base, member_offset});
                 reg_alloc.push<simd128>(simd_reg);
@@ -2736,7 +2620,7 @@ namespace occult::x86_64 {
                 auto fval = reg_alloc.pop<simd128>();
                 auto base = reg_alloc.pop<grp>();
 
-                // four bytes for an f32, and no widening to double on the way
+                // an f32 is read as four bytes, without widening to double
                 if (member_type == "float32") w->emit_movss(mem{base, member_offset}, fval);
                 else                          w->emit_movsd(mem{base, member_offset}, fval);
 
@@ -3078,7 +2962,7 @@ namespace occult::x86_64 {
                     case ir_opcode::op_dereference: {
                         auto operand = std::get<std::int64_t>(instr.operand);
                         auto addr = reg_alloc.pop<grp>();
-                        // every step but the last walks a pointer, a machine word
+                        // every step except the last loads a pointer
                         const std::string t = (pointee_at + 1 == i) ? pointee : std::string();
                         if (pointee_float(t)) {
                             // walk the pointer, then read the last step as a float
@@ -3138,7 +3022,7 @@ namespace occult::x86_64 {
                         }
                         auto val = reg_alloc.pop<grp>();
                         auto addr = reg_alloc.pop<grp>();
-                        // as narrow as the pointer said
+                        // load at the pointee's width
                         const std::string t = (pointee_at + 1 == i) ? pointee : std::string();
                         switch (pointee_bytes(t)) {
                         case 1: w->emit_mov(mem{as_8(addr)}, as_8(val)); break;
@@ -3220,6 +3104,8 @@ namespace occult::x86_64 {
                     }
                     case ir_opcode::op_array_decl: {
                         handle_array_decl(func, i, instr, local_variable_map, local_array_metadata, totalsizes);
+                        zero_array_storage(reg_alloc, local_variable_map, local_array_metadata,
+                                           std::get<std::string>(instr.operand));
                         break;
                     }
                     case ir_opcode::op_declare_where_to_store: {
@@ -3275,7 +3161,7 @@ namespace occult::x86_64 {
                         }
                         reachable = true;
 
-                        // two labels with one name would silently make the second win
+                        // a duplicate label would silently resolve to the second one
                         if (label_map.contains(label_name)) {
                             throw std::runtime_error("Label \"" + source_label(label_name) + "\" appears twice in one function");
                         }
@@ -3287,7 +3173,7 @@ namespace occult::x86_64 {
                     case ir_opcode::op_error_jump: {
                         const auto label = std::get<std::string>(instr.operand);
                         const auto carried = reg_alloc.state();
-                        w->push_bytes({0x74, 0x05}); // jz past the jmp: nothing in flight
+                        w->push_bytes({0x74, 0x05}); // jz past the jmp when no error is pending
                         reg_alloc.restore({});
                         sync_to_label(label);
                         w->push_bytes({opcode::NOP, opcode::NOP, opcode::NOP, opcode::NOP, opcode::NOP});
@@ -3296,9 +3182,6 @@ namespace occult::x86_64 {
 
                         break;
                     }
-                    // an error is leaving the function: return whatever is in rax,
-                    // except that a caller copying a big struct out reads the
-                    // address it passed, so that goes back as usual
                     case ir_opcode::op_propagate: {
                         reg_alloc.restore({});
                         if (returns_in_memory(func.type) && sret_offset != 0) {
@@ -3371,7 +3254,7 @@ namespace occult::x86_64 {
             }
 
             while (w->get_code().size() % 16 != 0) {
-                w->get_code().push_back(0xCC); // int3: never reached, loud if it is
+                w->get_code().push_back(0xCC); // int3: unreachable
             }
 
             auto loc = w->get_code().size();

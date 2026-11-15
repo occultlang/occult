@@ -19,15 +19,15 @@
 #include "lexer/lexer.hpp"
 #include "parser/cst.hpp"
 #include "parser/error_builtin.hpp"
+#include "parser/lower_new.hpp"
 #include "parser/parser.hpp"
 #include "parser/parser_maps.hpp"
-#include "backend/codegen/ir_lifter.hpp"
 #include "backend/codegen/x86_64_assembler.hpp"
 #include "backend/linker/coff_object.hpp"
 #include "backend/linker/elf_object.hpp"
 #include "backend/linker/linker.hpp"
 
-// a crash in JIT'd code is caught rather than taking the compiler with it
+// catch a crash in JIT'd code instead of crashing the compiler
 static jmp_buf jit_jmp_buf;
 static volatile sig_atomic_t jit_signal_caught = 0;
 
@@ -260,6 +260,10 @@ void display_help() {
                  "                            of a coff object. For a toolchain that\n"
                  "                            names its own libraries, such as\n"
                  "                            mingw-w64, whose ld warns about them\n"
+              << "        --warnings        Show the linter's warnings (hidden by\n"
+              << "                            default; `-Wall` is accepted too).\n"
+              << "                            Errors are always shown; this only\n"
+              << "                            controls [LINT WARN] output\n"
               << "        --check             Parse and lint only; run nothing (for editors)\n"
               << "        --stdin             Read the source from stdin; <source.occ> still\n"
               << "                            names it and anchors include/import paths\n"
@@ -267,6 +271,12 @@ void display_help() {
               << "                            resolved use, one JSON object per line (for editors)\n"
               << "  -h,   --help              Show this message\n";
 }
+
+// -Wclobbered: the JIT's longjmp path returns before these locals are read
+#if defined(__GNUC__) && !defined(__clang__)
+# pragma GCC diagnostic push
+# pragma GCC diagnostic ignored "-Wclobbered"
+#endif
 
 int main(int argc, char* argv[]) {
     std::string input_file;
@@ -285,6 +295,7 @@ int main(int argc, char* argv[]) {
 #endif
     bool abi_was_given = false;
     bool defaultlibs = true;
+    bool show_warnings = false;
     bool check_only = false;
     bool from_stdin = false;
     bool emit_index = false;
@@ -360,6 +371,9 @@ int main(int argc, char* argv[]) {
             display_help();
             return 0;
         }
+        else if (arg == "--warnings" || arg == "-Wall") {
+            show_warnings = true;
+        }
         else {
             input_file = arg;
         }
@@ -413,13 +427,21 @@ int main(int argc, char* argv[]) {
         if (!check_only) {
             return 1;
         }
-        // an editor wants every error at once: keep going and lint whatever did parse
+        // --check reports every error: lint whatever parsed
     }
     if (showtime) {
         std::cout << GREEN << "[OCCULTC] Completed parsing \033[0m" << duration.count() << "ms\n";
     }
     try {
         occult::lower_error_builtin(cst.get(), occult::target_win64);
+    }
+    catch (const std::exception& e) {
+        std::cerr << RED << "[OCCULTC] " << e.what() << RESET << std::endl;
+        return 1;
+    }
+
+    try {
+        occult::lower_self_construction(cst.get(), occult::target_win64);
     }
     catch (const std::exception& e) {
         std::cerr << RED << "[OCCULTC] " << e.what() << RESET << std::endl;
@@ -486,20 +508,39 @@ int main(int argc, char* argv[]) {
             }
         }
     }
+    std::size_t lint_error_count = 0;
+    std::size_t lint_warning_count = 0;
     for (const auto& err : linter.get_errors()) {
-        const char* prefix = (err.level == occult::lint_error::severity::error) ? RED "[LINT ERROR] " RESET : YELLOW "[LINT WARN]  " RESET;
+        const bool is_error = err.level == occult::lint_error::severity::error;
+        if (!is_error) {
+            ++lint_warning_count;
+            if (!show_warnings && !check_only) {
+                continue;               // --warnings / -Wall opts in; editors (--check) always get them
+            }
+        }
+        const char* prefix = is_error ? RED "[LINT ERROR] " RESET : YELLOW "[LINT WARN]  " RESET;
         std::cerr << prefix;
         if (err.line != 0) {
             std::cerr << (err.file ? *err.file : input_file) << ':' << err.line << ':' << err.column << ": ";
+        }
+        else if (!err.origin.empty()) {
+            std::cerr << err.origin << ": ";
         }
         std::cerr << err.message;
         if (!err.function.empty()) {
             std::cerr << "  (in function '" << err.function << "')";
         }
         std::cerr << "\n";
+        if (is_error) {
+            ++lint_error_count;
+        }
+    }
+    if (!show_warnings && !check_only && lint_warning_count > 0 && verbose) {
+        std::cerr << YELLOW << "[OCCULTC] " << lint_warning_count
+                  << " warning(s) hidden; pass --warnings to see them" << RESET << "\n";
     }
     if (!lint_ok) {
-        std::cerr << RED << "[OCCULTC] Linting failed \u2014 " << linter.get_errors().size() << " error(s)" << RESET << "\n";
+        std::cerr << RED << "[OCCULTC] Linting failed \u2014 " << lint_error_count << " error(s)" << RESET << "\n";
         return 1;
     }
     if (check_only) {
@@ -519,18 +560,6 @@ int main(int argc, char* argv[]) {
         occult::ir_gen::visualize_structs(ir_structs);
         occult::ir_gen::visualize_stack_ir(ir);
     }
-
-    /*start = std::chrono::high_resolution_clock::now();
-    occult::ir_lifter ir_lifter(ir); // lift to register ir
-    auto reg_ir = ir_lifter.lift();
-    end = std::chrono::high_resolution_clock::now();
-    duration = end - start;
-    if (showtime) {
-        std::cout << GREEN << "[OCCULTC] Completed lifting IR \033[0m" << duration.count() << "ms\n";
-    }
-    if (debug) {
-        occult::ir_lifter::visualize_register_ir(reg_ir);
-    }*/
 
     // -c leaves libraries to whatever links the object
     if (object_out && !load_libs.empty()) {
@@ -599,14 +628,6 @@ int main(int argc, char* argv[]) {
     if (showtime) {
         std::cout << GREEN << "[OCCULTC] Completed converting IR to machine code \033[0m" << duration.count() << "ms\n";
     }
-
-    /*if (debug && jit) {
-      for (const auto& pair : jit_runtime.function_map) {
-        std::cout << pair.first << std::endl;
-        //std::cout << "0x" << std::hex <<
-    //reinterpret_cast<std::int64_t>(&pair.second) << std::dec << std::endl;
-      }
-    }*/
 
 #ifdef __linux
     if (jit) {
@@ -826,3 +847,7 @@ int main(int argc, char* argv[]) {
 
     return exit_code;
 }
+
+#if defined(__GNUC__) && !defined(__clang__)
+# pragma GCC diagnostic pop
+#endif

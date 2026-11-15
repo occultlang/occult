@@ -8,6 +8,14 @@
 #include "parser_maps.hpp"
 
 namespace occult {
+    namespace {
+        struct type_env {
+            const std::unordered_map<std::string, std::vector<token_t>>* aliases = nullptr;
+            const std::unordered_map<std::string, generic_template>* structs = nullptr;
+        };
+
+        std::string canonical_type_name(const std::vector<token_t>& toks, const type_env& env = {});
+    } // namespace
     parser::parser(const std::vector<token_t>& stream, const std::string& source_file_path, const std::string& source) : root(cst::new_node<cst_root>()), stream(stream), source_file_path(source_file_path) {
         if (!source.empty()) {
             std::istringstream ss(source);
@@ -46,7 +54,7 @@ namespace occult {
 
     void parser::mark(const token_t& t) const {
         if (t.line == 0) {
-            return; // synthetic tokens say nothing useful
+            return; // synthetic tokens have no position
         }
         if (!interned_path) {
             interned_path = cst::intern_file(source_file_path);
@@ -378,7 +386,7 @@ namespace occult {
         }
     }
 
-    bool parser::is_castable(token_t t) {
+    bool parser::is_castable(token_t t) const {
         switch (t.tt) {
         case int64_keyword_tt:
         case int32_keyword_tt:
@@ -391,6 +399,8 @@ namespace occult {
         case float32_keyword_tt:
         case float64_keyword_tt:
         case char_keyword_tt:
+        case boolean_keyword_tt:
+        case string_keyword_tt:
             {
                 return true;
             }
@@ -398,6 +408,39 @@ namespace occult {
             {
                 return false;
             }
+        }
+    }
+
+    bool parser::is_cast_target(const std::vector<token_t>& expr, std::size_t i) const {
+        if (i >= expr.size()) {
+            return false;
+        }
+        if (is_castable(expr[i])) {
+            return true;
+        }
+        if (expr[i].tt != identifier_tt || !cst_generic_type_cache.contains(expr[i].lexeme)) {
+            return false;
+        }
+        std::size_t j = i + 1;
+        while (j < expr.size() && expr[j].tt == multiply_operator_tt) {
+            ++j;
+        }
+        return j < expr.size() && expr[j].tt == left_paren_tt;
+    }
+
+    static bool is_binary_operator(token_type tt) {
+        switch (tt) {
+        case multiply_operator_tt: case division_operator_tt: case modulo_operator_tt:
+        case add_operator_tt: case subtract_operator_tt:
+        case bitwise_lshift_tt: case bitwise_rshift_tt:
+        case less_than_operator_tt: case greater_than_operator_tt:
+        case less_than_or_equal_operator_tt: case greater_than_or_equal_operator_tt:
+        case equals_operator_tt: case not_equals_operator_tt:
+        case bitwise_and_tt: case xor_operator_tt: case bitwise_or_tt:
+        case and_operator_tt: case or_operator_tt: case assignment_tt:
+            return true;
+        default:
+            return false;
         }
     }
 
@@ -427,7 +470,7 @@ namespace occult {
             }
 
             if (t.tt == left_paren_tt) {
-                // skip empty parens -- those are a call, not a group
+                // skip empty parens: those are a call, not a group
                 int depth = 1;
                 std::size_t close = i + 1;
                 while (close < expr.size() && depth > 0) {
@@ -511,9 +554,6 @@ namespace occult {
 
                 continue;
             }
-            /*else if (t.tt == reference_operator_tt || t.tt == dereference_operator_tt)
-            { expr_cst.push_back(cst_map[t.tt](t.lexeme));
-            }*/
             else if (t.tt == identifier_tt) {
                 if (i + 1 < expr.size() && expr.at(i + 1).tt == scope_resolution_tt) {
                     std::string full_path = t.lexeme;
@@ -732,7 +772,7 @@ namespace occult {
 
                 expr_cst.push_back(cst::new_node<cst_sizeof_expr>(type_name));
             }
-            else if (is_castable(t)) {
+            else if (is_cast_target(expr, i)) {
                 std::size_t type_i = i; // remember where the type keyword is
 
                 // a pointer cast: i64*(x), i64**(x), and so on
@@ -793,6 +833,16 @@ namespace occult {
                 }
             }
             else {
+                if (is_binary_operator(t.tt)) { // `a +;`, `(a *)`, `* a`, `a + * b`: an operand is missing
+                    const auto next = i + 1 < expr.size() ? expr.at(i + 1).tt : semicolon_tt;
+                    if (next == semicolon_tt || next == comma_tt || next == left_curly_bracket_tt || next == right_paren_tt) {
+                        throw parsing_error("an operand", t, pos, std::source_location::current().function_name()).with_message("'" + t.lexeme + "' has nothing on its right");
+                    }
+                    const auto prev = i > 0 ? expr.at(i - 1).tt : left_paren_tt;
+                    if (prev == left_paren_tt || is_binary_operator(prev)) {
+                        throw parsing_error("an operand", t, pos, std::source_location::current().function_name()).with_message("'" + t.lexeme + "' has nothing on its left");
+                    }
+                }
                 shunting_yard(operator_stack, expr_cst, t);
             }
         }
@@ -906,10 +956,38 @@ namespace occult {
         return node;
     }
 
+    // after a type name: `@`, any `*`s, then the declared name if present
+    void parser::parse_type_tail(cst* node) {
+        if (match(peek(), reference_operator_tt)) {
+            consume();
+            node->is_reference = true;
+        }
+        while (match(peek(), multiply_operator_tt)) {
+            consume();
+            node->num_pointers++;
+        }
+        if (match(peek(), identifier_tt)) {
+            node->add_child(parse_identifier());
+        }
+    }
+
+    // after `Name<`: parse the type arguments and return the instantiated struct's
+    // name (the template's name while an argument is still a type parameter)
+    std::string parser::generic_struct_name(const std::string& template_name) {
+        auto type_args = parse_type_argument_tokens();
+        return type_args_have_generic_params(type_args) ? template_name : instantiate_generic_struct(template_name, type_args);
+    }
+
+    // struct type `name` at token `at`, followed by its tail
+    std::unique_ptr<cst> parser::struct_type(const token_t& at, const std::string& name) {
+        auto node = cst::new_node<cst_struct>();
+        stamp_type(node.get(), at);
+        node->content = name;
+        parse_type_tail(node.get());
+        return node;
+    }
+
     std::unique_ptr<cst> parser::parse_datatype() {
-        // `const` as a prefix on a parameter / extern param / struct field is
-        // accepted and ignored. The keyword's local-variable enforcement
-        // check still applies on assignments to the named slot.
         while (match(peek(), const_keyword_tt)) {
             consume();
         }
@@ -969,35 +1047,7 @@ namespace occult {
                 consume(); // consume type name
                 consume(); // consume '<'
 
-                auto type_args = parse_type_argument_tokens();
-                const bool has_generic_param = type_args_have_generic_params(type_args);
-
-                std::string struct_name = template_name;
-                if (!has_generic_param) {
-                    struct_name = instantiate_generic_struct(template_name, type_args);
-                }
-
-                auto node = cst::new_node<cst_struct>();
-                stamp_type(node.get(), type_tok);
-                node->content = struct_name;
-
-                if (match(peek(), reference_operator_tt)) {
-                    consume();
-                    node->is_reference = true;
-                }
-
-                if (match(peek(), multiply_operator_tt)) {
-                    while (match(peek(), multiply_operator_tt)) {
-                        consume();
-                        node->num_pointers++;
-                    }
-                }
-
-                if (match(peek(), identifier_tt)) {
-                    node->add_child(parse_identifier());
-                }
-
-                return node;
+                return struct_type(type_tok, generic_struct_name(template_name));
             }
 
             if (custom_type_map.contains(qualified_name)) {
@@ -1006,27 +1056,7 @@ namespace occult {
                 consume(); // consume '::'
                 consume(); // consume type name
 
-                auto node = cst::new_node<cst_struct>();
-                stamp_type(node.get(), type_tok);
-                node->content = qualified_name;
-
-                if (match(peek(), reference_operator_tt)) {
-                    consume();
-                    node->is_reference = true;
-                }
-
-                if (match(peek(), multiply_operator_tt)) {
-                    while (match(peek(), multiply_operator_tt)) {
-                        consume();
-                        node->num_pointers++;
-                    }
-                }
-
-                if (match(peek(), identifier_tt)) {
-                    node->add_child(parse_identifier());
-                }
-
-                return node;
+                return struct_type(type_tok, qualified_name);
             }
         }
 
@@ -1036,33 +1066,15 @@ namespace occult {
             consume(); // consume template name
             consume(); // consume '<'
 
-            auto type_args = parse_type_argument_tokens();
-            const bool has_generic_param = type_args_have_generic_params(type_args);
+            return struct_type(type_tok, generic_struct_name(template_name));
+        }
 
-            std::string struct_name = template_name;
-            if (!has_generic_param) {
-                struct_name = instantiate_generic_struct(template_name, type_args);
-            }
-
+        if (spec_registration && match(peek(), identifier_tt) && generic_struct_templates.contains(peek().lexeme)) {
             auto node = cst::new_node<cst_struct>();
-            stamp_type(node.get(), type_tok);
-            node->content = struct_name;
+            node->content = peek().lexeme;
+            consume();
 
-            if (match(peek(), reference_operator_tt)) {
-                consume();
-                node->is_reference = true;
-            }
-
-            if (match(peek(), multiply_operator_tt)) {
-                while (match(peek(), multiply_operator_tt)) {
-                    consume();
-                    node->num_pointers++;
-                }
-            }
-
-            if (match(peek(), identifier_tt)) {
-                node->add_child(parse_identifier());
-            }
+            parse_type_tail(node.get());
 
             return node;
         }
@@ -1082,48 +1094,14 @@ namespace occult {
             const auto type_name = peek().lexeme;
             consume();
 
-            auto node = cst::new_node<cst_struct>();
-            stamp_type(node.get(), type_tok);
-            node->content = type_name;
-
-            if (match(peek(), reference_operator_tt)) {
-                consume();
-                node->is_reference = true;
-            }
-
-            if (match(peek(), multiply_operator_tt)) {
-                while (match(peek(), multiply_operator_tt)) {
-                    consume();
-                    node->num_pointers++;
-                }
-            }
-
-            if (match(peek(), identifier_tt)) {
-                node->add_child(parse_identifier());
-            }
-
-            return node;
+            return struct_type(type_tok, type_name);
         }
 
         if (match(peek(), identifier_tt) && cst_generic_type_cache.contains(peek().lexeme)) {
             auto node = cst::new_node<cst_generic_type>(peek().lexeme);
             consume();
 
-            if (match(peek(), reference_operator_tt)) {
-                consume();
-                node->is_reference = true;
-            }
-
-            if (match(peek(), multiply_operator_tt)) {
-                while (match(peek(), multiply_operator_tt)) {
-                    consume();
-                    node->num_pointers++;
-                }
-            }
-
-            if (match(peek(), identifier_tt)) {
-                node->add_child(parse_identifier());
-            }
+            parse_type_tail(node.get());
 
             return node;
         }
@@ -1153,12 +1131,7 @@ namespace occult {
         consume(); // consume function keyword
 
         auto name = parse_identifier();
-        // `fn Type::method(...)` -- a method declaration qualified by its
-        // owning struct name. parse_function_call_expr already builds the
-        // same "Type::method" lookup key for obj.method(obj) calls, so a
-        // qualified decl here puts the function in func_map under the key
-        // the call site asks for. multi-segment paths are allowed too:
-        // `fn Mod::Type::method(...)` builds "Mod::Type::method".
+
         while (match(peek(), scope_resolution_tt)) {
             consume();
             if (!match(peek(), identifier_tt)) {
@@ -1195,7 +1168,7 @@ namespace occult {
                     break;
                 }
 
-                auto arg = parse_datatype(); // now handles generics
+                auto arg = parse_datatype();
 
                 if (!arg) {
                     throw parsing_error("valid type in function argument", peek(), pos, std::source_location::current().function_name());
@@ -1334,10 +1307,8 @@ namespace occult {
                     break;
                 }
                 if (match(peek(), end_of_file_tt) || at_top_level_item()) {
-                    // a `}` is missing and indentation didn't say where. close the block here
-                    // instead of swallowing the rest of the file: this function still gets
-                    // checked and the next one parses. every enclosing block unwinds the same
-                    // way, so report only once, at the `{` whose `}` was mis-indented if any
+                    // a `}` is missing and indentation doesn't show where: close the block here so
+                    // the rest of the file still parses. Report it once, at the mis-indented `{` if any.
                     if (!unclosed_reported) {
                         unclosed_reported = true;
                         never_closed(brace_suspect ? brace_suspect : open_at);
@@ -1346,11 +1317,17 @@ namespace occult {
                 }
                 const auto start = pos;
                 try {
-                    block_node->add_child(parse_keyword());
+                    const auto stmt_begin = peek();
+                    auto stmt = parse_keyword();
+
+                    if (stmt && stmt->origin.empty()) {
+                        stmt->origin = source_file_path + ":" + std::to_string(stmt_begin.line);
+                    }
+
+                    block_node->add_child(std::move(stmt));
                 }
                 catch (const std::exception& ex) {
-                    // one bad statement shouldn't cost the whole function, and with it every
-                    // later error in it: report it, skip to the statement's end, carry on
+                    // report a bad statement, skip to its end and continue
                     parser_state = state::failed;
                     ++error_count;
                     if (const auto* pe = dynamic_cast<const parsing_error*>(&ex)) {
@@ -1600,7 +1577,7 @@ namespace occult {
         return goto_node;
     }
 
-    // somewhere: a label. the colon tells it from an assignment or a call.
+    // `name:` is a label; the colon tells it apart from an assignment or a call
     std::unique_ptr<cst_labelstmt> parser::parse_label() {
         auto label_node = cst::new_node<cst_labelstmt>();
         label_node->content = peek().lexeme;
@@ -1643,6 +1620,11 @@ namespace occult {
         consume(); // consume string keyword
 
         auto node = cst::new_node<cst_string>();
+
+        while (match(peek(), multiply_operator_tt)) {
+            consume();
+            ++node->num_pointers;
+        }
 
         if (match(peek(), identifier_tt)) {
             node->add_child(parse_identifier()); // add identifier as a child node
@@ -1879,6 +1861,16 @@ namespace occult {
         return node;
     }
 
+    namespace {
+        // Keeps `struct_body_depth` balanced on every exit, including a throw
+        // out of the field loop.
+        struct struct_body_guard {
+            int& depth;
+            explicit struct_body_guard(int& d) : depth(d) {}
+            ~struct_body_guard() { depth--; }
+        };
+    } // namespace
+
     std::unique_ptr<cst_struct> parser::parse_struct(bool is_extern) {
         consume(); // consume struct
 
@@ -1900,6 +1892,8 @@ namespace occult {
         if (match(peek(), left_curly_bracket_tt)) {
             const auto open_at = pos;
             consume();
+            struct_body_depth++;
+            struct_body_guard derive_guard{struct_body_depth};
 
             for (;;) {
                 if (match(peek(), right_curly_bracket_tt)) {
@@ -1965,9 +1959,6 @@ namespace occult {
         throw parsing_error("{ in struct declaration", peek(), pos, std::source_location::current().function_name());
     }
 
-    // Parse `type Name = <datatype>;`. The right-hand side is stored as a
-    // raw token sequence. parse_datatype splices it in whenever Name is
-    // used as a type later on.
     std::unique_ptr<cst> parser::parse_type_alias() {
         consume(); // 'type'
         auto name = parse_identifier();
@@ -2955,6 +2946,58 @@ namespace occult {
         return asm_node;
     }
 
+    // `lhs;` or `lhs = rhs;` ending at the `;` `semi` tokens ahead, where lhs is a
+    // call (if `calls`) or an access chain that takes the assignment. Returns null
+    // otherwise, with pos on the `;`.
+    std::unique_ptr<cst> parser::parse_access_statement(std::ptrdiff_t semi, bool calls) {
+        const std::vector<token_t> sub_stream = {stream.begin() + pos, stream.begin() + pos + semi + 1};
+        std::ptrdiff_t assign_pos = -1;
+        int depth = 0;
+        for (std::size_t k = 0; k < sub_stream.size() && assign_pos < 0; k++) {
+            switch (sub_stream[k].tt) {
+            case left_paren_tt:
+            case left_bracket_tt:
+            case left_curly_bracket_tt: depth++; break;
+            case right_paren_tt:
+            case right_bracket_tt:
+            case right_curly_bracket_tt: depth--; break;
+            case assignment_tt:
+                if (depth == 0) assign_pos = static_cast<std::ptrdiff_t>(k);
+                break;
+            default: break;
+            }
+        }
+        std::vector<std::unique_ptr<cst>> converted_rpn;
+        std::vector<std::unique_ptr<cst>> rhs_rpn;
+        if (assign_pos < 0) {
+            converted_rpn = parse_expression(sub_stream);
+        }
+        else {
+            converted_rpn = parse_expression({sub_stream.begin(), sub_stream.begin() + assign_pos});
+            rhs_rpn = parse_expression({sub_stream.begin() + assign_pos + 1, sub_stream.end()});
+        }
+        pos += semi;
+
+        if (converted_rpn.size() != 1 || !converted_rpn.front()) {
+            return nullptr;
+        }
+        auto lhs = std::move(converted_rpn.front());
+        const bool is_call = calls && lhs->content == "start_call";
+        if (!is_call && lhs->get_type() != cst_type::memberaccess && lhs->get_type() != cst_type::arrayaccess) {
+            return nullptr;
+        }
+        consume(); // the `;`
+        if (is_call || rhs_rpn.empty()) {
+            return lhs;
+        }
+        auto assign = cst::new_node<cst_assignment>();
+        for (auto& n : rhs_rpn) {
+            assign->add_child(std::move(n));
+        }
+        lhs->add_child(std::move(assign));
+        return lhs;
+    }
+
     std::unique_ptr<cst> parser::parse_keyword(bool nested_function) {
         ++recursion_depth;
 
@@ -2968,7 +3011,7 @@ namespace occult {
             throw parsing_error("expression (recursion depth exceeded)", peek(), pos, std::source_location::current().function_name());
         }
 
-        if (nested_function) { // a new top-level item: forget the previous one's brace trouble
+        if (nested_function) { // a new top-level item: reset the brace diagnostics
             brace_suspect = 0;
             unclosed_reported = false;
         }
@@ -2980,18 +3023,136 @@ namespace occult {
         if (match(peek(), generic_keyword_tt)) {
             cst_generic_type_cache.clear();
 
-            /*
-                Just have to clear these above ^^^
-                Prevents reuse of generics in structs and functions
-            */
-
             consume();
 
             if (match(peek(), less_than_operator_tt)) {
                 consume(); // '<'
 
+                struct registration_guard {
+                    int& depth;
+                    ~registration_guard() { --depth; }
+                } guard{++template_registration_depth};
+
                 if (match(peek(), greater_than_operator_tt)) {
                     throw parsing_error("typename in generic definition", peek(), pos, std::source_location::current().function_name());
+                }
+
+                {
+                    const auto entries = peek_type_argument_tokens();
+                    std::size_t names = 0;
+                    std::size_t concrete = 0;
+                    for (const auto& entry : entries) {
+                        if (entry.size() == 1 && entry.front().tt == identifier_tt) {
+                            ++names;
+                        }
+                        else {
+                            ++concrete;
+                        }
+                    }
+
+
+                    if (concrete > 0) {
+                        const auto type_args = parse_type_argument_tokens(); // consumes through '>'
+                        const std::string args_key = mangle_type_args_key(type_args);
+
+                        std::vector<std::string> spec_entries;
+                        spec_entries.reserve(type_args.size());
+                        for (const auto& arg : type_args) {
+                            const bool free_entry = arg.size() == 1 && arg.front().tt == identifier_tt;
+                            spec_entries.push_back(free_entry ? arg.front().lexeme : canonical_type_name(arg));
+                        }
+
+                        for (const auto& arg : type_args) {
+                            if (arg.size() == 1 && arg.front().tt == identifier_tt) {
+                                cst_generic_type_cache[arg.front().lexeme] = cst::new_node<cst_generic_type>(arg.front().lexeme);
+                            }
+                        }
+                        const auto spec_start = pos;
+
+                        struct spec_guard {
+                            bool& flag;
+                            ~spec_guard() { flag = false; }
+                        } sp_guard{spec_registration};
+                        spec_registration = true;
+
+                        if (match(peek(), struct_keyword_tt)) {
+                            auto struct_node = parse_struct();
+                            const auto spec_end = pos;
+                            const std::string base = struct_node->get_children().front()->content;
+
+                            if (!generic_struct_templates.contains(base)) {
+                                throw parsing_error("the generic struct this specializes (declare `generic<...> struct " + base + "` first)",
+                                                    peek(), pos, std::source_location::current().function_name());
+                            }
+
+
+                            generic_struct_templates[base + "<" + args_key + ">"] =
+                                { {}, std::vector<token_t>(stream.begin() + spec_start, stream.begin() + spec_end), base, true, spec_entries, source_file_path };
+
+                            custom_type_map.erase(base);
+                            cst_generic_type_cache.clear();
+
+                            return cst::new_node<cst_root>();
+                        }
+
+                        if (match(peek(), function_keyword_tt)) {
+                            auto func_node = parse_function();
+                            const auto spec_end = pos;
+                            const std::string base = func_node->get_children().front()->content;
+
+                            if (!generic_func_templates.contains(base)) {
+                                throw parsing_error("the generic function this specializes (declare `generic<...> fn " + base + "` first)",
+                                                    peek(), pos, std::source_location::current().function_name());
+                            }
+
+                            const auto& primary_tokens = generic_func_templates[base].tokens;
+                            int primary_params = -1;
+                            {
+                                std::size_t k = 0;
+                                while (k < primary_tokens.size() && primary_tokens[k].tt != left_paren_tt) k++;
+                                if (k < primary_tokens.size()) {
+                                    int paren = 0, angles = 0, commas = 0;
+                                    bool any = false;
+                                    for (std::size_t j = k; j < primary_tokens.size(); j++) {
+                                        const auto& tk = primary_tokens[j];
+                                        if (tk.tt == left_paren_tt) { paren++; any |= paren == 1; }
+                                        else if (tk.tt == right_paren_tt) { if (--paren == 0) break; }
+                                        else if (tk.tt == less_than_operator_tt) angles++;
+                                        else if (tk.tt == greater_than_operator_tt) { if (angles > 0) angles--; }
+                                        else if (tk.tt == bitwise_rshift_tt) { angles -= 2; if (angles < 0) angles = 0; }
+                                        else if (tk.tt == comma_tt && paren == 1 && angles == 0) commas++;
+                                    }
+                                    primary_params = (any && commas == 0 && primary_tokens.size() > k + 1 &&
+                                                      primary_tokens[k + 1].tt == right_paren_tt) ? 0 : commas + 1;
+                                }
+                            }
+
+                            int spec_params = 0;
+                            for (const auto& child : func_node->get_children()) {
+                                if (child->get_type() == cst_type::functionarguments) {
+                                    spec_params = static_cast<int>(child->get_children().size());
+                                }
+                            }
+
+                            if (primary_params >= 0 && primary_params != spec_params) {
+                                throw parsing_error("specialization of `" + base + "` takes " + std::to_string(spec_params) +
+                                                        " parameter(s), the generic it specializes takes " + std::to_string(primary_params) +
+                                                        " -- a specialization replaces the body, not the calling shape",
+                                                    peek(), pos, std::source_location::current().function_name());
+                            }
+
+
+                            generic_func_templates[base + "<" + args_key + ">"] =
+                                { {}, std::vector<token_t>(stream.begin() + spec_start, stream.begin() + spec_end), base, true, spec_entries, source_file_path };
+
+                            cst_generic_type_cache.clear();
+
+                            return cst::new_node<cst_root>();
+                        }
+
+                        throw parsing_error("function or struct definition after the specialization's type arguments",
+                                            peek(), pos, std::source_location::current().function_name());
+                    }
                 }
 
                 std::vector<std::string> type_params;
@@ -3017,6 +3178,11 @@ namespace occult {
                 consume(); // '>'
 
                 auto template_start = pos;
+                struct gen_capture_guard {
+                    int& depth;
+                    ~gen_capture_guard() { depth--; }
+                } gen_capture_ender{generic_template_capture};
+                generic_template_capture++;
 
                 if (match(peek(), struct_keyword_tt)) {
                     auto struct_node = parse_struct();
@@ -3024,7 +3190,7 @@ namespace occult {
 
                     auto struct_name = struct_node->get_children().front()->content;
 
-                    generic_struct_templates[struct_name] = {type_params, std::vector<token_t>(stream.begin() + template_start, stream.begin() + template_end), struct_name, source_file_path};
+                    generic_struct_templates[struct_name] = {type_params, std::vector<token_t>(stream.begin() + template_start, stream.begin() + template_end), struct_name, false, {}, source_file_path};
 
                     custom_type_map.erase(struct_name);
                     cst_generic_type_cache.clear();
@@ -3037,7 +3203,7 @@ namespace occult {
 
                     auto func_name = func_node->get_children().front()->content;
 
-                    generic_func_templates[func_name] = {type_params, std::vector<token_t>(stream.begin() + template_start, stream.begin() + template_end), func_name, source_file_path};
+                    generic_func_templates[func_name] = {type_params, std::vector<token_t>(stream.begin() + template_start, stream.begin() + template_end), func_name, false, {}, source_file_path};
 
                     cst_generic_type_cache.clear();
 
@@ -3417,107 +3583,6 @@ namespace occult {
 
             return node;
         }
-        /*if (match(peek(), dereference_operator_tt)) {
-            auto deref_count = 0;
-            while (!match(peek(), left_paren_tt) && !match(peek(), identifier_tt)) {
-                deref_count++;
-                consume();
-            }
-
-            if (match(peek(), identifier_tt)) {
-                auto deref_node =
-        cst::new_node<cst_dereference>(std::to_string(deref_count));
-
-                auto deref_expr = cst::new_node<cst_generic_expr>();
-
-                deref_expr->add_child(parse_identifier());
-
-                deref_node->add_child(std::move(deref_expr));
-
-                if (match(peek(), assignment_tt)) {
-                    auto assignment = parse_assignment();
-
-                    if (match(peek(), semicolon_tt)) {
-                        throw parsing_error("expression (found empty assignment)",
-        peek(), pos, std::source_location::current().function_name());
-                    }
-
-                    parse_expression_until(assignment.get(),
-                                           semicolon_tt); // parse the expression
-        until the semicolon
-
-                    deref_node->add_child(std::move(assignment));
-                }
-
-                if (match(peek(), semicolon_tt)) {
-                    consume();
-                } else {
-                    throw parsing_error(";", peek(), pos,
-        std::source_location::current().function_name());
-                }
-
-                return deref_node;
-            }
-
-            if (match(peek(), left_paren_tt)) {
-                consume(); // consume the '('
-
-                auto deref_node =
-        cst::new_node<cst_dereference>(std::to_string(deref_count)); auto deref_expr =
-        cst::new_node<cst_generic_expr>();
-
-                // Use the new function to find matching paren
-                const auto matching_paren_pos = find_matching_paren(stream.begin() +
-        pos, stream.end()); if (matching_paren_pos == -1) { throw
-        parsing_error("matching )", peek(), pos,
-        std::source_location::current().function_name());
-                }
-
-                std::vector<token_t> sub_stream = {stream.begin() + pos,
-        stream.begin() + pos + matching_paren_pos}; auto converted_rpn =
-        parse_expression(sub_stream);
-
-                for (auto& c : converted_rpn) {
-                    deref_expr->add_child(std::move(c));
-                }
-
-                pos += matching_paren_pos; // move past the expression
-                deref_node->add_child(std::move(deref_expr));
-
-                if (match(peek(), right_paren_tt)) {
-                    consume();
-                } else {
-                    throw parsing_error(")", peek(), pos,
-        std::source_location::current().function_name());
-                }
-
-                if (match(peek(), assignment_tt)) {
-                    auto assignment = parse_assignment();
-
-                    if (match(peek(), semicolon_tt)) {
-                        throw parsing_error("expression (found empty assignment)",
-        peek(), pos, std::source_location::current().function_name());
-                    }
-
-                    parse_expression_until(assignment.get(),
-                                           semicolon_tt); // parse the expression
-        until the semicolon
-
-                    deref_node->add_child(std::move(assignment));
-                }
-
-                if (match(peek(), semicolon_tt)) {
-                    consume();
-                } else {
-                    throw parsing_error(";", peek(), pos,
-        std::source_location::current().function_name());
-                }
-
-                return deref_node;
-            }
-            // throw parsing_error("<identifier>", peek(), pos,
-            // std::source_location::current().function_name());
-        }*/
         if (match(peek(), dereference_operator_tt)) {
             auto deref_count = 0;
             while (match(peek(), dereference_operator_tt)) {
@@ -3910,60 +3975,10 @@ namespace occult {
             if (first_semicolon_pos == -1) {
                 throw parsing_error(";", peek(), pos, std::source_location::current().function_name());
             }
-            std::vector<token_t> sub_stream = {stream.begin() + pos, stream.begin() + pos + first_semicolon_pos + 1};
-            auto find_assign = [](const std::vector<token_t>& toks) -> std::ptrdiff_t {
-                int depth = 0;
-                for (std::size_t k = 0; k < toks.size(); k++) {
-                    switch (toks[k].tt) {
-                    case left_paren_tt:
-                    case left_bracket_tt:
-                    case left_curly_bracket_tt: depth++; break;
-                    case right_paren_tt:
-                    case right_bracket_tt:
-                    case right_curly_bracket_tt: depth--; break;
-                    case assignment_tt:
-                        if (depth == 0) return static_cast<std::ptrdiff_t>(k);
-                        break;
-                    default: break;
-                    }
-                }
-                return -1;
-            };
-            const std::ptrdiff_t ap = find_assign(sub_stream);
-            std::vector<std::unique_ptr<cst>> converted_rpn;
-            std::vector<std::unique_ptr<cst>> rhs_rpn;
-            if (ap < 0) {
-                converted_rpn = parse_expression(sub_stream);
+            if (auto stmt = parse_access_statement(first_semicolon_pos, false)) {
+                return stmt;
             }
-            else {
-                std::vector<token_t> lhs_tokens(sub_stream.begin(), sub_stream.begin() + ap);
-                std::vector<token_t> rhs_tokens(sub_stream.begin() + ap + 1, sub_stream.end());
-                converted_rpn = parse_expression(lhs_tokens);
-                rhs_rpn = parse_expression(rhs_tokens);
-            }
-            pos += first_semicolon_pos;
-            if (match(peek(), semicolon_tt)) {
-                consume();
-            }
-            else {
-                throw parsing_error(";", peek(), pos, std::source_location::current().function_name());
-            }
-            auto is_access_root3 = [](cst* n) {
-                return n && (n->get_type() == cst_type::memberaccess
-                             || n->get_type() == cst_type::arrayaccess);
-            };
-            if (converted_rpn.size() == 1 && is_access_root3(converted_rpn.front().get())) {
-                if (rhs_rpn.empty()) {
-                    return std::move(converted_rpn.front());
-                }
-                auto lhs = std::move(converted_rpn.front());
-                auto assign = cst::new_node<cst_assignment>();
-                for (auto& n : rhs_rpn) {
-                    assign->add_child(std::move(n));
-                }
-                lhs->add_child(std::move(assign));
-                return lhs;
-            }
+            consume();
             throw parsing_error("a valid access or call statement", peek(), pos, std::source_location::current().function_name());
         }
         if (match(peek(), identifier_tt) && peek(1).tt == left_paren_tt) { // fn call
@@ -3979,148 +3994,43 @@ namespace occult {
                 const auto& err_tok = (scan + 1 < stream.size()) ? stream[scan + 1] : stream[scan];
                 throw parsing_error(";", err_tok, pos, std::source_location::current().function_name());
             }
-            std::vector<token_t> sub_stream = {stream.begin() + pos, stream.begin() + pos + first_semicolon_pos + 1};
-            auto find_top_level_assign = [](const std::vector<token_t>& toks) -> std::ptrdiff_t {
-                int depth = 0;
-                for (std::size_t k = 0; k < toks.size(); k++) {
-                    switch (toks[k].tt) {
-                    case left_paren_tt:
-                    case left_bracket_tt:
-                    case left_curly_bracket_tt: depth++; break;
-                    case right_paren_tt:
-                    case right_bracket_tt:
-                    case right_curly_bracket_tt: depth--; break;
-                    case assignment_tt:
-                        if (depth == 0) return static_cast<std::ptrdiff_t>(k);
-                        break;
-                    default: break;
-                    }
-                }
-                return -1;
-            };
-
-            const std::ptrdiff_t assign_pos = find_top_level_assign(sub_stream);
-            std::vector<std::unique_ptr<cst>> converted_rpn;
-            std::vector<std::unique_ptr<cst>> rhs_rpn;
-            if (assign_pos < 0) {
-                converted_rpn = parse_expression(sub_stream);
+            if (auto stmt = parse_access_statement(first_semicolon_pos, true)) {
+                return stmt;
             }
-            else {
-                std::vector<token_t> lhs_tokens(sub_stream.begin(), sub_stream.begin() + assign_pos);
-                std::vector<token_t> rhs_tokens(sub_stream.begin() + assign_pos + 1, sub_stream.end());
-                converted_rpn = parse_expression(lhs_tokens);
-                rhs_rpn = parse_expression(rhs_tokens);
-            }
-            pos += first_semicolon_pos;
-
-            if (converted_rpn.size() == 1 && converted_rpn.at(0)->content == "start_call") {
-                if (match(peek(), semicolon_tt)) {
-                    consume();
-                }
-                else {
-                    throw parsing_error(";", peek(), pos, std::source_location::current().function_name());
-                }
-
-                return std::move(converted_rpn.at(0));
-            }
-
-            auto is_access_root = [](cst* n) {
-                return n && (n->get_type() == cst_type::memberaccess
-                             || n->get_type() == cst_type::arrayaccess);
-            };
-            if (converted_rpn.size() == 1 && is_access_root(converted_rpn.front().get())) {
-                if (match(peek(), semicolon_tt)) {
-                    consume();
-                }
-                else {
-                    throw parsing_error(";", peek(), pos, std::source_location::current().function_name());
-                }
-
-                if (rhs_rpn.empty()) {
-                    return std::move(converted_rpn.front());
-                }
-
-                auto lhs = std::move(converted_rpn.front());
-                auto assign = cst::new_node<cst_assignment>();
-                for (auto& n : rhs_rpn) {
-                    assign->add_child(std::move(n));
-                }
-                lhs->add_child(std::move(assign));
-                return lhs;
-            }
-
             throw parsing_error("a valid function call statement", peek(), pos, std::source_location::current().function_name());
         }
-        if (match(peek(), identifier_tt) && peek(1).tt == period_tt && peek(2).tt == identifier_tt && peek(3).tt == left_paren_tt) {
+        bool is_method_call_stmt = false;
+        if (match(peek(), identifier_tt) && peek(1).tt == period_tt && peek(2).tt == identifier_tt) {
+            if (peek(3).tt == left_paren_tt) {
+                is_method_call_stmt = true;
+            }
+            else if (peek(3).tt == less_than_operator_tt) {
+                std::size_t s = pos + 4;
+                int depth = 1;
+                while (s < stream.size() && depth > 0) {
+                    const auto& tok = stream[s];
+                    if (tok.tt == less_than_operator_tt)       depth++;
+                    else if (tok.tt == greater_than_operator_tt) depth--;
+                    else if (tok.tt == bitwise_rshift_tt)        depth -= 2;
+                    else if (tok.tt == semicolon_tt || tok.tt == left_curly_bracket_tt) break;
+                    if (depth <= 0 && s + 1 < stream.size() && stream[s + 1].tt == left_paren_tt) {
+                        is_method_call_stmt = true;
+                        break;
+                    }
+                    s++;
+                }
+            }
+        }
+        if (is_method_call_stmt) {
             auto first_semicolon_pos = find_first_token(stream.begin() + pos, stream.end(), semicolon_tt);
             if (first_semicolon_pos == -1) {
                 throw parsing_error(";", peek(), pos, std::source_location::current().function_name());
             }
 
-            std::vector<token_t> sub_stream = {stream.begin() + pos, stream.begin() + pos + first_semicolon_pos + 1};
-
-            // `obj.method().field = v;`: same split-at-`=` dance as the
-            // bare-function-call case above. assignment stays out of
-            // shunting_yard, so parse the two halves separately.
-            auto find_top_level_assign2 = [](const std::vector<token_t>& toks) -> std::ptrdiff_t {
-                int depth = 0;
-                for (std::size_t k = 0; k < toks.size(); k++) {
-                    switch (toks[k].tt) {
-                    case left_paren_tt:
-                    case left_bracket_tt:
-                    case left_curly_bracket_tt: depth++; break;
-                    case right_paren_tt:
-                    case right_bracket_tt:
-                    case right_curly_bracket_tt: depth--; break;
-                    case assignment_tt:
-                        if (depth == 0) return static_cast<std::ptrdiff_t>(k);
-                        break;
-                    default: break;
-                    }
-                }
-                return -1;
-            };
-
-            const std::ptrdiff_t assign_pos = find_top_level_assign2(sub_stream);
-            std::vector<std::unique_ptr<cst>> converted_rpn;
-            std::vector<std::unique_ptr<cst>> rhs_rpn;
-            if (assign_pos < 0) {
-                converted_rpn = parse_expression(sub_stream);
+            if (auto stmt = parse_access_statement(first_semicolon_pos, true)) {
+                return stmt;
             }
-            else {
-                std::vector<token_t> lhs_tokens(sub_stream.begin(), sub_stream.begin() + assign_pos);
-                std::vector<token_t> rhs_tokens(sub_stream.begin() + assign_pos + 1, sub_stream.end());
-                converted_rpn = parse_expression(lhs_tokens);
-                rhs_rpn = parse_expression(rhs_tokens);
-            }
-            pos += first_semicolon_pos;
-
-            if (match(peek(), semicolon_tt)) {
-                consume();
-            }
-            else {
-                throw parsing_error(";", peek(), pos, std::source_location::current().function_name());
-            }
-
-            if (converted_rpn.size() == 1 && converted_rpn.at(0)->content == "start_call") {
-                return std::move(converted_rpn.at(0));
-            }
-            auto is_access_root2 = [](cst* n) {
-                return n && (n->get_type() == cst_type::memberaccess
-                             || n->get_type() == cst_type::arrayaccess);
-            };
-            if (converted_rpn.size() == 1 && is_access_root2(converted_rpn.front().get())) {
-                if (rhs_rpn.empty()) {
-                    return std::move(converted_rpn.front());
-                }
-                auto lhs = std::move(converted_rpn.front());
-                auto assign = cst::new_node<cst_assignment>();
-                for (auto& n : rhs_rpn) {
-                    assign->add_child(std::move(n));
-                }
-                lhs->add_child(std::move(assign));
-                return lhs;
-            }
+            consume();
             throw parsing_error("a valid method call statement", peek(), pos, std::source_location::current().function_name());
         }
         if (match(peek(), identifier_tt) && (peek(1).tt == left_bracket_tt || peek(1).tt == period_tt)) {
@@ -4296,12 +4206,6 @@ namespace occult {
         throw parsing_error("a valid statement or keyword", peek(), pos, std::source_location::current().function_name());
     }
 
-    /*
-        Returns true if the current position looks like a forward-referenced generic
-       struct type in a template context (e.g., child_entry<T>* where child_entry
-       isn't defined yet). If true, advances pos past the type reference.
-    */
-
     bool parser::try_parse_forward_generic_struct_type(std::unique_ptr<cst>& out_node) {
         if (!match(peek(), identifier_tt) || cst_generic_type_cache.empty() || pos + 1 >= stream.size() || !match(peek(1), less_than_operator_tt)) {
             return false;
@@ -4418,9 +4322,8 @@ namespace occult {
         return n;
     }
 
-    // the `}` at pos is alone on its line (so its column means something) and the file's braces
-    // don't balance: only then does indentation decide which block a `}` closes. valid code
-    // always balances, so it's never second-guessed
+    // true when the `}` at pos is alone on its line and the file's braces don't balance;
+    // only then does indentation decide which block it closes, so valid code is unaffected
     bool parser::own_line_close(std::uintptr_t open_at) const {
         return stream[pos].line != stream[open_at].line && line_indent(pos) == static_cast<int>(stream[pos].column);
     }
@@ -4515,6 +4418,672 @@ namespace occult {
         }
     }
 
+    namespace {
+        constexpr std::size_t npos = std::size_t(-1);
+
+        std::string canonical_type_name(const std::vector<token_t>& toks, const type_env& env) {
+            static const std::unordered_map<std::string, std::string> spellings = {
+                {"i8", "int8"}, {"i16", "int16"}, {"i32", "int32"}, {"i64", "int64"},
+                {"u8", "uint8"}, {"u16", "uint16"}, {"u32", "uint32"}, {"u64", "uint64"},
+                {"f32", "float32"}, {"f64", "float64"},
+                {"int8", "int8"}, {"int16", "int16"}, {"int32", "int32"}, {"int64", "int64"},
+                {"uint8", "uint8"}, {"uint16", "uint16"}, {"uint32", "uint32"}, {"uint64", "uint64"},
+                {"float32", "float32"}, {"float64", "float64"},
+                {"str", "string"}, {"string", "string"}, {"bool", "bool"}, {"char", "char"},
+            };
+
+            std::string out;
+            for (const auto& tok : toks) {
+                switch (tok.tt) {
+                case multiply_operator_tt:  out += "*";   continue;
+                case reference_operator_tt: out += "@";   continue;
+                case scope_resolution_tt:   out += "::";  continue;
+                case left_paren_tt:         out += "(";   continue;
+                case right_paren_tt:        out += ")";   continue;
+                case comma_tt:              out += ",";   continue;
+                case less_than_operator_tt: out += "<";   continue;
+                case greater_than_operator_tt: out += ">"; continue;
+                case bitwise_rshift_tt:      out += ">>"; continue;   // one token, two closers
+                default: break;
+                }
+
+                const bool is_type_keyword =
+                    (tok.tt >= int64_keyword_tt && tok.tt <= string_keyword_tt) ||
+                    tok.tt == boolean_keyword_tt;
+
+                if (env.aliases != nullptr && tok.tt == identifier_tt) {
+                    if (const auto al = env.aliases->find(tok.lexeme); al != env.aliases->end()) {
+                        static thread_local int alias_depth = 0;
+                        if (alias_depth < 8) {
+                            alias_depth++;
+                            out += canonical_type_name(al->second, env);
+                            alias_depth--;
+                            continue;
+                        }
+                    }
+                }
+
+                if (is_type_keyword) {
+                    if (const auto it = spellings.find(tok.lexeme); it != spellings.end()) {
+                        out += it->second;
+                    }
+                    else {
+                        out += tok.lexeme;
+                    }
+                    continue;
+                }
+
+                out += tok.lexeme;
+            }
+
+            return out;
+        }
+
+        bool type_seq_equal(const std::vector<token_t>& a, const std::vector<token_t>& b, const type_env& env = {}) {
+            if (a.empty() || b.empty()) {
+                return false;
+            }
+            return canonical_type_name(a, env) == canonical_type_name(b, env);
+        }
+
+        // Index of the `}` closing the `{` at `open`, or npos.
+        std::size_t matching_brace(const std::vector<token_t>& s, std::size_t open) {
+            int depth = 0;
+            for (std::size_t i = open; i < s.size(); i++) {
+                if (s[i].tt == left_curly_bracket_tt) depth++;
+                else if (s[i].tt == right_curly_bracket_tt && --depth == 0) return i;
+            }
+            return npos;
+        }
+
+        // Given the `}` of a then-block, index just past the whole
+        // `else {..}` / `else if .. {}` / `elseif .. {}` chain that follows it.
+        std::size_t else_chain_end(const std::vector<token_t>& s, std::size_t close) {
+            std::size_t j = close + 1;
+            while (j < s.size() && (s[j].tt == else_keyword_tt || s[j].tt == elseif_keyword_tt)) {
+                // `elseif` is one token that already carries the `if`
+                const std::size_t k = s[j].tt == elseif_keyword_tt ? j : j + 1;
+                if (k < s.size() && s[k].tt == left_curly_bracket_tt) {
+                    const std::size_t c = matching_brace(s, k);
+                    return c == npos ? s.size() : c + 1;
+                }
+                if (k < s.size() && (s[k].tt == if_keyword_tt || s[k].tt == elseif_keyword_tt)) {
+                    std::size_t p = k + 1;
+                    while (p < s.size() && s[p].tt != left_curly_bracket_tt) p++;
+                    const std::size_t c = matching_brace(s, p);
+                    if (c == npos) return s.size();
+                    j = c + 1;
+                    continue;
+                }
+                return s.size();
+            }
+            return j;
+        }
+
+        std::vector<token_t> expand_type_is(const std::vector<token_t>& in, const type_env& env = {}) {
+            std::vector<token_t> out;
+            out.reserve(in.size());
+
+            for (std::size_t i = 0; i < in.size();) {
+                const bool is_exact = in[i].tt == identifier_tt && in[i].lexeme == "is_type";
+                if (is_exact && i + 1 < in.size() && in[i + 1].tt == left_paren_tt) {
+                    std::vector<std::vector<token_t>> args(1);
+                    int depth = 1;
+                    int angles = 0;
+                    std::size_t k = i + 2;
+                    for (; k < in.size(); k++) {
+                        const auto& t = in[k];
+                        if (t.tt == left_paren_tt) {
+                            depth++;
+                        }
+                        else if (t.tt == right_paren_tt) {
+                            if (--depth == 0) break;
+                        }
+                        else if (t.tt == less_than_operator_tt) {
+                            angles++;
+                        }
+                        else if (t.tt == greater_than_operator_tt) {
+                            if (angles > 0) angles--;
+                        }
+                        else if (t.tt == bitwise_rshift_tt) {   // `>>` closes two
+                            angles -= 2;
+                            if (angles < 0) angles = 0;
+                        }
+
+                        if (t.tt == comma_tt && depth == 1 && angles == 0) {
+                            args.emplace_back();
+                            continue;
+                        }
+                        args.back().push_back(t);
+                    }
+
+                    if (k < in.size() && args.size() == 2) {
+                        if (env.structs != nullptr) {
+                            std::string base;
+                            for (const auto& tk : args[1]) {
+                                if (tk.tt == identifier_tt) { base = tk.lexeme; break; }
+                            }
+                            const auto tp = env.structs->find(base);
+                            if (tp != env.structs->end() && !tp->second.type_params.empty()) {
+                                int angles = 0, commas = 0, deepest = 0;
+                                for (const auto& tk : args[1]) {
+                                    if (tk.tt == less_than_operator_tt) { angles++; if (angles > deepest) deepest = angles; }
+                                    else if (tk.tt == greater_than_operator_tt) angles--;
+                                    else if (tk.tt == bitwise_rshift_tt) { angles -= 2; if (angles > deepest) deepest = angles; }
+                                    else if (tk.tt == comma_tt && angles == 1) commas++;
+                                }
+                                if (deepest >= 1 && commas + 1 != static_cast<int>(tp->second.type_params.size())) {
+                                    throw parsing_error("`" + base + "` takes " + std::to_string(tp->second.type_params.size()) +
+                                                            " type arguments, " + std::to_string(commas + 1) +
+                                                            " were given -- a type query with the wrong count would silently answer no",
+                                                        args[1].front(), 0, std::source_location::current().function_name());
+                                }
+                            }
+                        }
+
+                        const bool same = type_seq_equal(args[0], args[1], env);
+                        out.emplace_back(0, 0, "(", left_paren_tt);
+                        out.emplace_back(0, 0, same ? "1" : "0", number_literal_tt);
+                        out.emplace_back(0, 0, "==", equals_operator_tt);
+                        out.emplace_back(0, 0, "1", number_literal_tt);
+                        out.emplace_back(0, 0, ")", right_paren_tt);
+                        i = k + 1;
+                        continue;
+                    }
+                }
+
+                out.push_back(in[i++]);
+            }
+
+            return out;
+        }
+
+        // Decided at instantiation: the untaken branch is never parsed, linted or compiled
+        std::vector<token_t> fold_comptime_ifs(const std::vector<token_t>& in) {
+            std::vector<token_t> s = in;
+
+            for (bool changed = true; changed;) {
+                changed = false;
+
+                for (std::size_t i = 0; i + 6 < s.size(); i++) {
+                    if (s[i].tt != if_keyword_tt || s[i + 1].tt != left_paren_tt) continue;
+                    if (s[i + 2].tt != number_literal_tt || (s[i + 2].lexeme != "1" && s[i + 2].lexeme != "0")) continue;
+                    if (s[i + 3].tt != equals_operator_tt) continue;
+                    if (s[i + 4].tt != number_literal_tt || s[i + 4].lexeme != "1") continue;
+                    if (s[i + 5].tt != right_paren_tt || s[i + 6].tt != left_curly_bracket_tt) continue;
+
+                    const std::size_t close = matching_brace(s, i + 6);
+                    if (close == npos) continue;
+
+                    std::vector<token_t> next;
+                    next.insert(next.end(), s.begin(), s.begin() + i);
+
+                    if (s[i + 2].lexeme == "1") {
+                        next.insert(next.end(), s.begin() + i + 7, s.begin() + close);
+                        next.insert(next.end(), s.begin() + else_chain_end(s, close), s.end());
+                    }
+                    else if (close + 1 >= s.size() || (s[close + 1].tt != else_keyword_tt && s[close + 1].tt != elseif_keyword_tt)) {
+                        // `if (0 == 1) {A}` with nothing after it: A goes away
+                        next.insert(next.end(), s.begin() + close + 1, s.end());
+                    }
+                    else {
+                        // step past `else`; `elseif` is one token that already carries the `if`
+                        const std::size_t k = s[close + 1].tt == elseif_keyword_tt ? close + 1 : close + 2;
+                        if (k < s.size() && s[k].tt == left_curly_bracket_tt) {
+                            const std::size_t c2 = matching_brace(s, k);
+                            if (c2 == npos) break;
+                            next.insert(next.end(), s.begin() + k + 1, s.begin() + c2);
+                            next.insert(next.end(), s.begin() + c2 + 1, s.end());
+                        }
+                        else if (k < s.size() && (s[k].tt == if_keyword_tt || s[k].tt == elseif_keyword_tt)) {
+                            // `else if X {}` becomes a plain `if X {}` for the next round
+                            next.emplace_back(0, 0, "if", if_keyword_tt);
+                            next.insert(next.end(), s.begin() + k + 1, s.end());
+                        }
+                        else break;
+                    }
+
+                    s = std::move(next);
+                    changed = true;
+                    break;
+                }
+            }
+
+            return s;
+        }
+
+        // ---- compile-time conditions ---------------------------------------
+
+        std::int64_t comptime_type_size(const std::vector<token_t>& type_toks) {
+            const std::string name = canonical_type_name(type_toks);
+            if (name.empty()) {
+                return 0;
+            }
+            if (name.back() == '*' || name.ends_with("_ptr") || name.ends_with("_reference")) {
+                return 8;
+            }
+            static const std::unordered_map<std::string, std::int64_t> widths = {
+                {"int8", 1},   {"uint8", 1},   {"bool", 1},      {"char", 1},
+                {"int16", 2},  {"uint16", 2},
+                {"int32", 4},  {"uint32", 4},  {"float32", 4},
+                {"int64", 8},  {"uint64", 8},  {"float64", 8},   {"string", 8},
+            };
+            if (const auto it = widths.find(name); it != widths.end()) {
+                return it->second;
+            }
+            return 0;
+        }
+
+        // `0x10`, `16`, `16u`, `0bf58..ULL`: a source integer, in the widest
+        // type it fits.
+        std::int64_t comptime_integer(const std::string& lexeme) {
+            std::string t;
+            for (const char ch : lexeme) {
+                if (ch != 'u' && ch != 'U' && ch != 'l' && ch != 'L') {
+                    t += ch;
+                }
+            }
+            try {
+                return std::stoll(t, nullptr, 0);
+            }
+            catch (...) {
+                return 0;
+            }
+        }
+
+        std::unordered_map<std::string, std::int64_t> comptime_consts(const std::vector<token_t>& s) {
+            std::unordered_map<std::string, std::int64_t> out;
+
+            for (std::size_t i = 0; i + 4 < s.size(); i++) {
+                if (s[i].tt != const_keyword_tt) {
+                    continue;
+                }
+                std::size_t j = i + 1;
+                const auto& t0 = s[j];
+                const bool is_type = (t0.tt >= int8_keyword_tt && t0.tt <= string_keyword_tt) || t0.tt == boolean_keyword_tt;
+                if (!is_type) {
+                    continue;
+                }
+                while (j < s.size() && s[j].tt == multiply_operator_tt) {
+                    j++;
+                }
+                if (j + 3 >= s.size() || s[j].tt != identifier_tt || s[j + 1].tt != assignment_tt || s[j + 2].tt != number_literal_tt) {
+                    continue;
+                }
+                out[s[j].lexeme] = comptime_integer(s[j + 2].lexeme);
+                i = j + 2;
+            }
+
+            return out;
+        }
+
+        struct comptime_eval {
+            const std::vector<token_t>& s;
+            const std::unordered_map<std::string, std::int64_t>& consts;
+            std::size_t i = 0;
+            bool bad = false;
+
+            comptime_eval(const std::vector<token_t>& toks, const std::unordered_map<std::string, std::int64_t>& c) : s(toks), consts(c) {}
+
+            bool at(token_type tt) const { return i < s.size() && s[i].tt == tt; }
+            bool eat(token_type tt) {
+                if (at(tt)) { i++; return true; }
+                return false;
+            }
+
+            std::int64_t value() { return logic_or(); }
+
+            std::int64_t logic_or() {
+                std::int64_t v = logic_and();
+                while (eat(or_operator_tt)) {
+                    const std::int64_t r = logic_and();
+                    v = (v != 0 || r != 0) ? 1 : 0;
+                }
+                return v;
+            }
+
+            std::int64_t logic_and() {
+                std::int64_t v = bit_or();
+                while (eat(and_operator_tt)) {
+                    const std::int64_t r = bit_or();
+                    v = (v != 0 && r != 0) ? 1 : 0;
+                }
+                return v;
+            }
+
+            std::int64_t bit_or() {
+                std::int64_t v = bit_xor();
+                while (eat(bitwise_or_tt)) { v |= bit_xor(); }
+                return v;
+            }
+
+            std::int64_t bit_xor() {
+                std::int64_t v = bit_and();
+                while (eat(xor_operator_tt)) { v ^= bit_and(); }
+                return v;
+            }
+
+            std::int64_t bit_and() {
+                std::int64_t v = equality();
+                while (eat(bitwise_and_tt)) { v &= equality(); }
+                return v;
+            }
+
+            std::int64_t equality() {
+                std::int64_t v = relation();
+                for (;;) {
+                    if (eat(equals_operator_tt)) { v = (v == relation()) ? 1 : 0; }
+                    else if (eat(not_equals_operator_tt)) { v = (v != relation()) ? 1 : 0; }
+                    else return v;
+                }
+            }
+
+            std::int64_t relation() {
+                std::int64_t v = shift();
+                for (;;) {
+                    if (eat(less_than_operator_tt)) { v = (v < shift()) ? 1 : 0; }
+                    else if (eat(greater_than_operator_tt)) { v = (v > shift()) ? 1 : 0; }
+                    else if (eat(less_than_or_equal_operator_tt)) { v = (v <= shift()) ? 1 : 0; }
+                    else if (eat(greater_than_or_equal_operator_tt)) { v = (v >= shift()) ? 1 : 0; }
+                    else return v;
+                }
+            }
+
+            std::int64_t shift() {
+                std::int64_t v = additive();
+                for (;;) {
+                    if (eat(bitwise_lshift_tt)) { v <<= additive(); }
+                    else if (eat(bitwise_rshift_tt)) { v >>= additive(); }
+                    else return v;
+                }
+            }
+
+            std::int64_t additive() {
+                std::int64_t v = multiplicative();
+                for (;;) {
+                    if (eat(add_operator_tt)) { v += multiplicative(); }
+                    else if (eat(subtract_operator_tt)) { v -= multiplicative(); }
+                    else return v;
+                }
+            }
+
+            std::int64_t multiplicative() {
+                std::int64_t v = unary();
+                for (;;) {
+                    if (eat(multiply_operator_tt)) { v *= unary(); }
+                    else if (eat(division_operator_tt)) {
+                        const std::int64_t d = unary();
+                        v = d == 0 ? 0 : v / d;      // a division by zero at
+                    }                                 // compile time answers 0
+                    else if (eat(modulo_operator_tt)) {
+                        const std::int64_t d = unary();
+                        v = d == 0 ? 0 : v % d;
+                    }
+                    else return v;
+                }
+            }
+
+            std::int64_t unary() {
+                if (eat(subtract_operator_tt)) return -unary();
+                if (eat(unary_not_operator_tt)) return unary() == 0 ? 1 : 0;
+                if (eat(unary_bitwise_not_tt)) return ~unary();
+                return primary();
+            }
+
+            std::int64_t primary() {
+                if (eat(left_paren_tt)) {
+                    const std::int64_t v = logic_or();
+                    if (!eat(right_paren_tt)) {
+                        bad = true;
+                    }
+                    return v;
+                }
+
+                if (at(sizeof_keyword_tt)) {
+                    i++;
+                    if (!eat(left_paren_tt)) { bad = true; return 0; }
+                    std::vector<token_t> type_toks;
+                    int depth = 1;
+                    while (i < s.size()) {
+                        if (s[i].tt == left_paren_tt) depth++;
+                        else if (s[i].tt == right_paren_tt) { if (--depth == 0) break; }
+                        type_toks.push_back(s[i]);
+                        i++;
+                    }
+                    if (!eat(right_paren_tt)) { bad = true; return 0; }
+                    const std::int64_t size = comptime_type_size(type_toks);
+                    if (size == 0) {
+                        bad = true;   // struct sizes are only known to the backend
+                    }
+                    return size;
+                }
+
+                if (eat(true_keyword_tt))  return 1;
+                if (eat(false_keyword_tt)) return 0;
+
+                if (at(number_literal_tt)) {
+                    const std::int64_t v = comptime_integer(s[i].lexeme);
+                    i++;
+                    return v;
+                }
+
+                if (at(identifier_tt)) {
+                    const auto it = consts.find(s[i].lexeme);
+                    if (it == consts.end()) {
+                        bad = true;   // a name this pass does not know
+                        return 0;
+                    }
+                    i++;
+                    return it->second;
+                }
+
+                bad = true;
+                return 0;
+            }
+        };
+
+        // Decide the `if`s a generic body can answer now, and rewrite each into
+        // the literal the branch-pruning pass already understands.
+        std::vector<token_t> fold_comptime_conditions(const std::vector<token_t>& in) {
+            const auto consts = comptime_consts(in);
+            std::vector<token_t> out;
+            out.reserve(in.size());
+
+            for (std::size_t i = 0; i < in.size();) {
+                if (in[i].tt == if_keyword_tt && i + 1 < in.size() && in[i + 1].tt == left_paren_tt) {
+                    std::vector<token_t> cond;
+                    int depth = 1;
+                    std::size_t j = i + 2;
+                    for (; j < in.size(); j++) {
+                        if (in[j].tt == left_paren_tt) depth++;
+                        else if (in[j].tt == right_paren_tt) {
+                            if (--depth == 0) break;
+                        }
+                        cond.push_back(in[j]);
+                    }
+
+                    // Only a `... ) {` condition: an `if` whose parenthesis
+                    // closes on something else is left to the parser.
+                    if (j < in.size() && depth == 0 && j + 1 < in.size() && in[j + 1].tt == left_curly_bracket_tt) {
+                        comptime_eval e(cond, consts);
+                        const std::int64_t v = e.value();
+                        if (!e.bad && e.i == cond.size()) {
+                            out.emplace_back(0, 0, "if", if_keyword_tt);
+                            out.emplace_back(0, 0, "(", left_paren_tt);
+                            out.emplace_back(0, 0, v != 0 ? "1" : "0", number_literal_tt);
+                            out.emplace_back(0, 0, "==", equals_operator_tt);
+                            out.emplace_back(0, 0, "1", number_literal_tt);
+                            out.emplace_back(0, 0, ")", right_paren_tt);
+                            i = j + 1;
+                            continue;
+                        }
+                    }
+                }
+
+                out.push_back(in[i++]);
+            }
+
+            return out;
+        }
+
+        std::vector<token_t> expand_type_queries(const std::vector<token_t>& in) {
+            static const std::unordered_map<std::string, std::string> bitcast_for = {
+                {"float64", "__bitcast_f64"}, {"float32", "__bitcast_f32"},
+                {"int64", "__bitcast_i64"}, {"int32", "__bitcast_i32"},
+            };
+            static const std::unordered_map<std::string, std::int64_t> primitive_id = {
+                {"int8", 1},   {"uint8", 1},   {"bool", 1},     {"char", 1},
+                {"int16", 2},  {"uint16", 2},
+                {"int32", 3},  {"uint32", 3},  {"float32", 4},
+                {"int64", 5},  {"uint64", 5},  {"float64", 6},  {"string", 7},
+            };
+
+            auto paren_args = [](const std::vector<token_t>& s, std::size_t open) {
+                std::pair<std::vector<token_t>, std::size_t> r;
+                int depth = 1;
+                for (std::size_t k = open + 1; k < s.size(); k++) {
+                    if (s[k].tt == left_paren_tt) depth++;
+                    else if (s[k].tt == right_paren_tt) {
+                        if (--depth == 0) { r.second = k; return r; }
+                    }
+                    r.first.push_back(s[k]);
+                }
+                r.second = std::size_t(-1);
+                return r;
+            };
+
+            auto angle_args = [](const std::vector<token_t>& s, std::size_t open) {
+                std::pair<std::vector<token_t>, std::size_t> r;
+                int depth = 1;
+                for (std::size_t k = open + 1; k < s.size(); k++) {
+                    if (s[k].tt == less_than_operator_tt) depth++;
+                    else if (s[k].tt == greater_than_operator_tt) {
+                        if (--depth == 0) { r.second = k; return r; }
+                    }
+                    else if (s[k].tt == bitwise_rshift_tt) {
+                        depth -= 2;
+                        if (depth <= 0) { r.second = k; return r; }
+                    }
+                    r.first.push_back(s[k]);
+                }
+                r.second = std::size_t(-1);
+                return r;
+            };
+
+            std::vector<token_t> out;
+            out.reserve(in.size());
+
+            for (std::size_t i = 0; i < in.size();) {
+                const auto& tok = in[i];
+
+                if (tok.tt == identifier_tt && tok.lexeme == "__bitcast_to" && i + 1 < in.size() && in[i + 1].tt == less_than_operator_tt) {
+                    const auto [type_toks, close] = angle_args(in, i + 1);
+                    const std::string name = canonical_type_name(type_toks);
+                    if (close != std::size_t(-1)) {
+                        const auto it = bitcast_for.find(name);
+                        if (it != bitcast_for.end()) {
+                            out.emplace_back(tok.line, tok.column, it->second, identifier_tt);
+                            i = close + 1; // at the `(` of the call
+                            continue;
+                        }
+                    }
+                }
+
+                if (tok.tt == identifier_tt && (tok.lexeme == "type_id" || tok.lexeme == "type_name") && i + 1 < in.size() && in[i + 1].tt == left_paren_tt) {
+                    const auto [type_toks, close] = paren_args(in, i + 1);
+                    const std::string name = canonical_type_name(type_toks);
+                    if (!name.empty() && close != std::size_t(-1)) {
+                        if (tok.lexeme == "type_name") {
+                            out.emplace_back(tok.line, tok.column, name, string_literal_tt);
+                        }
+                        else if (const auto it = primitive_id.find(name); it != primitive_id.end()) {
+                            out.emplace_back(tok.line, tok.column, std::to_string(it->second), number_literal_tt);
+                        }
+                        else {
+                            std::uint64_t h = 1469598103934665603ULL;
+                            for (const char ch : name) {
+                                h = (h ^ static_cast<std::uint64_t>(static_cast<unsigned char>(ch))) * 1099511628211ULL;
+                            }
+                            out.emplace_back(tok.line, tok.column, std::to_string((h >> 1) & 0x7fffffffffffffffULL), number_literal_tt);
+                        }
+                        i = close + 1; // past the `)`
+                        continue;
+                    }
+                }
+
+                out.push_back(in[i++]);
+            }
+
+            return out;
+        }
+
+        std::vector<token_t> resolve_comptime(std::vector<token_t> toks, const type_env& env = {}) {
+            return fold_comptime_ifs(fold_comptime_conditions(expand_type_is(expand_type_queries(std::move(toks)), env)));
+        }
+    } // namespace
+
+    std::vector<std::vector<token_t>> parser::peek_type_argument_tokens() const {
+        std::vector<std::vector<token_t>> type_args;
+        std::vector<token_t> current_arg;
+        int depth = 1;
+
+        for (std::size_t s = pos; s < stream.size(); s++) {
+            const auto& tok = stream[s];
+
+            if (tok.tt == end_of_file_tt) {
+                break;
+            }
+            if (tok.tt == less_than_operator_tt) {
+                depth++;
+                current_arg.push_back(tok);
+                continue;
+            }
+            if (tok.tt == bitwise_rshift_tt) { // `>>` closes two levels
+                depth -= 2;
+                if (depth <= 0) {
+                    type_args.push_back(current_arg);
+                    return type_args;
+                }
+                current_arg.emplace_back(tok.line, tok.column, ">", greater_than_operator_tt);
+                continue;
+            }
+            if (tok.tt == greater_than_operator_tt) {
+                depth--;
+                if (depth == 0) {
+                    type_args.push_back(current_arg);
+                    return type_args;
+                }
+                current_arg.push_back(tok);
+                continue;
+            }
+            if (tok.tt == comma_tt && depth == 1) {
+                type_args.push_back(current_arg);
+                current_arg.clear();
+                continue;
+            }
+
+            current_arg.push_back(tok);
+        }
+
+        type_args.push_back(current_arg);
+        return type_args;
+    }
+
+    std::string parser::mangle_type_args_key(const std::vector<std::vector<token_t>>& concrete_type_args) const {
+        std::string key;
+        for (const auto& arg_tokens : concrete_type_args) {
+            auto piece = mangle_type_token_sequence(arg_tokens);
+            if (!piece.empty()) {
+                if (!key.empty()) {
+                    key.push_back('_');
+                }
+                key += piece;
+            }
+        }
+        return key;
+    }
+
+
     std::vector<std::vector<token_t>> parser::parse_type_argument_tokens() {
         std::vector<std::vector<token_t>> type_args;
         std::vector<token_t> current_arg;
@@ -4604,7 +5173,8 @@ namespace occult {
                 piece = "ns";
             }
             else if (tok.tt == multiply_operator_tt) {
-                piece = "ptr";
+                // `p`, not `ptr`: `Vector<i64*>` must not mangle to the `_ptr` pointer-to-struct suffix
+                piece = "p";
             }
             else if (tok.tt == reference_operator_tt) {
                 piece = "ref";
@@ -4645,36 +5215,96 @@ namespace occult {
         return mangled;
     }
 
-    std::string parser::instantiate_generic_struct(const std::string& template_name, const std::vector<std::vector<token_t>>& concrete_type_args) {
-        const std::string mangled_name = mangle_generic_struct_name(template_name, concrete_type_args);
-        std::string base_template_name = template_name;
-        if (auto scope_pos = base_template_name.find_last_of(':'); scope_pos != std::string::npos) {
-            base_template_name = base_template_name.substr(scope_pos + 1);
+    // The most specific matching specialization wins (most concrete entries); the primary if none match
+    std::string parser::best_specialization(const std::string& template_name,
+                                            const std::vector<std::vector<token_t>>& concrete_type_args,
+                                            const std::unordered_map<std::string, generic_template>& templates) const {
+        std::vector<std::string> arg_keys;
+        arg_keys.reserve(concrete_type_args.size());
+        for (const auto& arg : concrete_type_args) {
+            arg_keys.push_back(canonical_type_name(arg));
         }
-        if (custom_type_map.contains(mangled_name))
-            return mangled_name;
 
-        auto& tmpl = generic_struct_templates[template_name];
+        std::vector<std::string> primary_params;
+        if (const auto it = templates.find(template_name); it != templates.end()) {
+            primary_params = it->second.type_params;
+        }
 
+        const std::string prefix = template_name + "<";
+        std::string best_key;
+        std::string rival;
+        int best_score = 0; // the primary template scores 0
+
+        for (const auto& [key, tmpl] : templates) {
+            if (!tmpl.is_specialization || key.compare(0, prefix.size(), prefix) != 0) {
+                continue;
+            }
+            if (tmpl.spec_entries.size() != arg_keys.size()) {
+                continue;
+            }
+
+            int concrete = 0;
+            bool matches = true;
+            for (std::size_t i = 0; i < arg_keys.size(); i++) {
+                const std::string& entry = tmpl.spec_entries[i];
+                if (entry == arg_keys[i]) {
+                    concrete++;
+                    continue;
+                }
+                // free: a name of the primary, binding to this argument
+                if (std::find(primary_params.begin(), primary_params.end(), entry) != primary_params.end()) {
+                    continue;
+                }
+                matches = false;
+                break;
+            }
+
+            if (!matches) {
+                continue;
+            }
+            if (concrete > best_score) {
+                best_score = concrete;
+                rival = best_key;
+                best_key = key;
+            }
+            else if (concrete == best_score && concrete > 0 && !best_key.empty()) {
+                rival = key;
+            }
+        }
+
+        if (!rival.empty() && !best_key.empty()) {
+            const std::string shown = rival < best_key ? rival + " and " + best_key : best_key + " and " + rival;
+            std::cerr << RED << "[OCCULTC] two specializations of " << template_name
+                      << " are equally specific for these type arguments: " << shown << RESET << "\n";
+        }
+
+        return best_key;
+    }
+
+    // bind a generic's type parameters (or a specialization's free entries) to
+    // its type arguments
+    static std::unordered_map<std::string, std::vector<token_t>> bind_type_params(const generic_template& tmpl, bool is_spec, const std::vector<std::vector<token_t>>& concrete_type_args) {
         std::unordered_map<std::string, std::vector<token_t>> type_map;
-        for (std::size_t i = 0; i < tmpl.type_params.size() && i < concrete_type_args.size(); i++) {
-            type_map[tmpl.type_params[i]] = concrete_type_args[i];
+        if (!is_spec) {
+            for (std::size_t i = 0; i < tmpl.type_params.size() && i < concrete_type_args.size(); i++) {
+                type_map[tmpl.type_params[i]] = concrete_type_args[i];
+            }
         }
+        else {
+            for (std::size_t i = 0; i < tmpl.spec_entries.size() && i < concrete_type_args.size(); i++) {
+                const std::string& entry = tmpl.spec_entries[i];
+                if (canonical_type_name(concrete_type_args[i]) != entry) {
+                    type_map[entry] = concrete_type_args[i];
+                }
+            }
+        }
+        return type_map;
+    }
 
-        std::vector<token_t> substituted;
-        for (auto tok : tmpl.tokens) {
-            if (tok.tt == identifier_tt && type_map.contains(tok.lexeme)) {
-                const auto& mapped = type_map[tok.lexeme];
-                for (auto m : mapped) { m.line = 0; m.column = 0; substituted.push_back(m); } // the type args' own positions are in another place; mark them synthetic
-            }
-            else if (tok.tt == identifier_tt && (tok.lexeme == template_name || tok.lexeme == base_template_name)) {
-                tok.lexeme = mangled_name;
-                substituted.push_back(tok);
-            }
-            else {
-                substituted.push_back(tok);
-            }
-        }
+    // parse an instance's tokens in place of the stream, restore the stream,
+    // and add the struct or function to the tree
+    void parser::parse_instance(std::vector<token_t> substituted, const std::string& file, bool is_struct) {
+        substituted = resolve_comptime(std::move(substituted), type_env{&type_aliases, &generic_struct_templates});
         substituted.emplace_back(0, 0, "", end_of_file_tt);
 
         auto saved_stream = std::move(stream);
@@ -4686,14 +5316,16 @@ namespace occult {
         unclosed_reported = false;
         const int saved_balance = brace_balance;
         brace_balance = count_braces(substituted);
-        interned_path = cst::intern_file(tmpl.file.empty() ? source_file_path : tmpl.file);
+        interned_path = cst::intern_file(file.empty() ? source_file_path : file);
         auto saved_cache = std::move(cst_generic_type_cache);
 
         stream = std::move(substituted);
         pos = 0;
         cst_generic_type_cache.clear();
 
-        std::unique_ptr<cst_struct> struct_node = parse_struct();
+        std::unique_ptr<cst> node;
+        if (is_struct) node = parse_struct();
+        else           node = parse_function();
 
         stream = std::move(saved_stream);
         pos = saved_pos;
@@ -4703,18 +5335,47 @@ namespace occult {
         brace_balance = saved_balance;
         cst_generic_type_cache = std::move(saved_cache);
 
-        root->add_child(std::move(struct_node));
+        root->add_child(std::move(node));
+    }
 
-        instantiate_methods_for_struct(template_name, mangled_name, concrete_type_args);
+    std::string parser::instantiate_generic_struct(const std::string& template_name, const std::vector<std::vector<token_t>>& concrete_type_args) {
+        const std::string mangled_name = mangle_generic_struct_name(template_name, concrete_type_args);
+        std::string base_template_name = template_name;
+        if (auto scope_pos = base_template_name.find_last_of(':'); scope_pos != std::string::npos) {
+            base_template_name = base_template_name.substr(scope_pos + 1);
+        }
+        const std::string spec_key = best_specialization(template_name, concrete_type_args, generic_struct_templates);
+        const bool is_spec = !spec_key.empty();
+
+        if (custom_type_map.contains(mangled_name))
+            return mangled_name;
+
+        auto& tmpl = is_spec ? generic_struct_templates[spec_key] : generic_struct_templates[template_name];
+
+        auto type_map = bind_type_params(tmpl, is_spec, concrete_type_args);
+
+        std::vector<token_t> substituted;
+        for (auto tok : tmpl.tokens) {
+            if (tok.tt == identifier_tt && type_map.contains(tok.lexeme)) {
+                const auto& mapped = type_map[tok.lexeme];
+                for (auto m : mapped) { m.line = 0; m.column = 0; substituted.push_back(m); } // type arguments come from elsewhere: mark them synthetic
+            }
+            else if (tok.tt == identifier_tt && (tok.lexeme == template_name || tok.lexeme == base_template_name)) {
+                tok.lexeme = mangled_name;
+                substituted.push_back(tok);
+            }
+            else {
+                substituted.push_back(tok);
+            }
+        }
+        parse_instance(std::move(substituted), tmpl.file, true);
+
+        // queued, since a method specialization's signature can name this struct before it is registered
+        pending_methods.push_back({template_name, mangled_name, concrete_type_args});
 
         return mangled_name;
     }
 
-    // When a generic struct is instantiated, instantiate every `fn Name::method(...)`
-    // template whose receiver is that struct, substituting the struct's concrete
-    // type args into the method body. The method lands in func_map under the
-    // mangled struct's name (e.g. `Adder_float64::get`) so a later `a.get()` call
-    // on an `Adder<f64>` resolves through the ordinary method-dispatch path.
     void parser::instantiate_methods_for_struct(const std::string& struct_template_name,
                                                  const std::string& new_struct_name,
                                                  const std::vector<std::vector<token_t>>& concrete_type_args) {
@@ -4722,6 +5383,9 @@ namespace occult {
 
         std::vector<std::string> matching_templates;
         for (const auto& [fn_name, _] : generic_func_templates) {
+            if (fn_name.find('<') != std::string::npos) {
+                continue; // a specialization of a method, matched per instantiation below
+            }
             if (fn_name.size() > prefix.size() && fn_name.compare(0, prefix.size(), prefix) == 0) {
                 matching_templates.push_back(fn_name);
             }
@@ -4735,12 +5399,12 @@ namespace occult {
                 continue;
             instantiated_generics.insert(new_fn_name);
 
-            auto& tmpl = generic_func_templates[template_name];
+            const std::string spec_key = best_specialization(template_name, concrete_type_args, generic_func_templates);
+            const bool is_spec = !spec_key.empty();
 
-            std::unordered_map<std::string, std::vector<token_t>> type_map;
-            for (std::size_t i = 0; i < tmpl.type_params.size() && i < concrete_type_args.size(); i++) {
-                type_map[tmpl.type_params[i]] = concrete_type_args[i];
-            }
+            auto& tmpl = is_spec ? generic_func_templates[spec_key] : generic_func_templates[template_name];
+
+            auto type_map = bind_type_params(tmpl, is_spec, concrete_type_args);
 
             std::vector<token_t> substituted;
             for (std::size_t i = 0; i < tmpl.tokens.size(); i++) {
@@ -4748,7 +5412,7 @@ namespace occult {
 
                 if (tok.tt == identifier_tt && type_map.contains(tok.lexeme)) {
                     const auto& mapped = type_map[tok.lexeme];
-                    for (auto m : mapped) { m.line = 0; m.column = 0; substituted.push_back(m); } // the type args' own positions are in another place; mark them synthetic
+                    for (auto m : mapped) { m.line = 0; m.column = 0; substituted.push_back(m); } // type arguments come from elsewhere: mark them synthetic
                     continue;
                 }
 
@@ -4757,9 +5421,6 @@ namespace occult {
                     renamed.lexeme = new_struct_name;
                     substituted.push_back(renamed);
 
-                    // Skip a following `<...>` so `Adder<T>` collapses to the
-                    // concrete `Adder_float64` instead of being left as a
-                    // generic instance that parse_datatype would retry.
                     if (i + 1 < tmpl.tokens.size() && tmpl.tokens[i + 1].tt == less_than_operator_tt) {
                         int depth = 1;
                         i += 2;
@@ -4776,35 +5437,7 @@ namespace occult {
 
                 substituted.push_back(tok);
             }
-            substituted.emplace_back(0, 0, "", end_of_file_tt);
-
-            auto saved_stream = std::move(stream);
-            auto saved_pos = pos;
-            const auto saved_path = interned_path;
-        const auto saved_suspect = brace_suspect; // indexes into the stream being swapped out
-        const bool saved_unclosed = unclosed_reported;
-        brace_suspect = 0;
-        unclosed_reported = false;
-        const int saved_balance = brace_balance;
-        brace_balance = count_braces(substituted);
-            interned_path = cst::intern_file(tmpl.file.empty() ? source_file_path : tmpl.file);
-            auto saved_cache = std::move(cst_generic_type_cache);
-
-            stream = std::move(substituted);
-            pos = 0;
-            cst_generic_type_cache.clear();
-
-            auto func_node = parse_function();
-
-            stream = std::move(saved_stream);
-            pos = saved_pos;
-            interned_path = saved_path;
-        brace_suspect = saved_suspect;
-        unclosed_reported = saved_unclosed;
-        brace_balance = saved_balance;
-            cst_generic_type_cache = std::move(saved_cache);
-
-            root->add_child(std::move(func_node));
+            parse_instance(std::move(substituted), tmpl.file, false);
         }
     }
 
@@ -4817,23 +5450,23 @@ namespace occult {
             }
         }
 
+        const std::string spec_key = best_specialization(template_name, concrete_type_args, generic_func_templates);
+        const bool is_spec = !spec_key.empty();
+
         if (instantiated_generics.contains(mangled_name))
             return;
         instantiated_generics.insert(mangled_name);
 
-        auto& tmpl = generic_func_templates[template_name];
+        auto& tmpl = is_spec ? generic_func_templates[spec_key] : generic_func_templates[template_name];
 
-        std::unordered_map<std::string, std::vector<token_t>> type_map;
-        for (std::size_t i = 0; i < tmpl.type_params.size() && i < concrete_type_args.size(); i++) {
-            type_map[tmpl.type_params[i]] = concrete_type_args[i];
-        }
+        auto type_map = bind_type_params(tmpl, is_spec, concrete_type_args);
 
         std::vector<token_t> substituted;
         bool name_mangled = false;
         for (const auto& tok : tmpl.tokens) {
             if (tok.tt == identifier_tt && type_map.contains(tok.lexeme)) {
                 const auto& mapped = type_map[tok.lexeme];
-                for (auto m : mapped) { m.line = 0; m.column = 0; substituted.push_back(m); } // the type args' own positions are in another place; mark them synthetic
+                for (auto m : mapped) { m.line = 0; m.column = 0; substituted.push_back(m); } // type arguments come from elsewhere: mark them synthetic
             }
             else if (!name_mangled && tok.tt == identifier_tt && tok.lexeme == template_name) {
                 auto mangled_tok = tok;
@@ -4845,44 +5478,40 @@ namespace occult {
                 substituted.push_back(tok);
             }
         }
-        substituted.emplace_back(0, 0, "", end_of_file_tt);
-
-        auto saved_stream = std::move(stream);
-        auto saved_pos = pos;
-        const auto saved_path = interned_path;
-        const auto saved_suspect = brace_suspect; // indexes into the stream being swapped out
-        const bool saved_unclosed = unclosed_reported;
-        brace_suspect = 0;
-        unclosed_reported = false;
-        const int saved_balance = brace_balance;
-        brace_balance = count_braces(substituted);
-        interned_path = cst::intern_file(tmpl.file.empty() ? source_file_path : tmpl.file);
-        auto saved_cache = std::move(cst_generic_type_cache);
-
-        stream = std::move(substituted);
-        pos = 0;
-        cst_generic_type_cache.clear();
-
-        auto func_node = parse_function();
-
-        stream = std::move(saved_stream);
-        pos = saved_pos;
-        interned_path = saved_path;
-        brace_suspect = saved_suspect;
-        unclosed_reported = saved_unclosed;
-        brace_balance = saved_balance;
-        cst_generic_type_cache = std::move(saved_cache);
-
-        root->add_child(std::move(func_node));
+        parse_instance(std::move(substituted), tmpl.file, false);
     }
 
     std::vector<token_t> parser::preprocess_generic_calls(const std::vector<token_t>& expr) {
         std::vector<token_t> result;
 
         for (std::size_t j = 0; j < expr.size(); j++) {
-            // `Type<T>::method(...)` — a factory-style call that names the
-            // instantiated struct up front. Rewritten to
-            // `MangledType::method(...)` so the normal call path takes over.
+            if (expr[j].tt == identifier_tt && expr[j].lexeme == "type_is"
+                && j + 1 < expr.size() && expr[j + 1].tt == left_paren_tt) {
+                throw parsing_error("type_is is now spelled is_type",
+                                    expr[j], j, std::source_location::current().function_name());
+            }
+
+            const bool query_call = expr[j].tt == identifier_tt
+                                    && expr[j].lexeme == "is_type"
+                                    && j + 1 < expr.size() && expr[j + 1].tt == left_paren_tt;
+            if (query_call) {
+                int depth = 1;
+                std::size_t s = j + 2;
+                while (s < expr.size() && depth > 0) {
+                    if (expr[s].tt == left_paren_tt) depth++;
+                    else if (expr[s].tt == right_paren_tt && --depth == 0) break;
+                    s++;
+                }
+
+                if (template_registration_depth == 0) {
+                    stray_type_is.push_back(expr[j]);
+                }
+
+                result.emplace_back(expr[j].line, expr[j].column, "0", number_literal_tt);
+                j = s; // resume after the ')'
+                continue;
+            }
+
             if (expr[j].tt == identifier_tt && generic_struct_templates.contains(expr[j].lexeme)
                 && j + 1 < expr.size() && expr[j + 1].tt == less_than_operator_tt) {
                 std::size_t s = j + 2;
@@ -5174,6 +5803,49 @@ namespace occult {
                 }
             }
         }
+
+        for (int round = 0; !pending_methods.empty(); ++round) {
+            if (round > 64) {
+                std::cerr << RED << "[OCCULTC] generic instantiation did not settle (a generic struct that instantiates itself)" << RESET << "\n";
+                parser_state = state::failed;
+                ++error_count;
+                pending_methods.clear();
+                break;
+            }
+
+            std::vector<pending_method_set> batch;
+            batch.swap(pending_methods);
+
+            for (const auto& p : batch) {
+                try {
+                    instantiate_methods_for_struct(p.struct_template_name, p.new_struct_name, p.concrete_type_args);
+                }
+                catch (const parsing_error& e) {
+                    parser_state = state::failed;
+                    ++error_count;
+
+                    e.set_context(source_file_path);
+                    synchronize(e);
+                }
+                catch (const std::exception& e) {
+                    parser_state = state::failed;
+                    ++error_count;
+                    std::cerr << RED << "[PARSE ERROR] " << RESET << source_file_path << ": while instantiating the methods of "
+                              << p.new_struct_name << ": " << e.what() << "\n";
+                }
+            }
+        }
+
+        for (const auto& tk : stray_type_is) {
+            parsing_error e("a generic<...> definition to answer it (type_is needs the concrete type of a type parameter, and this call is in ordinary code)",
+                            tk, pos, std::source_location::current().function_name());
+            e.set_context(source_file_path);
+
+            parser_state = state::failed;
+            ++error_count;
+            synchronize(e);
+        }
+        stray_type_is.clear();
 
         return std::move(root);
     }

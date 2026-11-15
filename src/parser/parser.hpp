@@ -12,6 +12,10 @@ namespace occult {
         std::vector<std::string> type_params;
         std::vector<token_t> tokens;
         std::string name;
+        bool is_specialization = false;
+
+        std::vector<std::string> spec_entries;
+
         std::string file; // where the template was written, so its instances point back there
     };
 
@@ -34,7 +38,25 @@ namespace occult {
         std::unordered_map<std::string, generic_template> generic_func_templates;
         std::unordered_set<std::string> instantiated_generics;
 
+        int template_registration_depth = 0;
+        std::vector<token_t> stray_type_is;
+
+        bool spec_registration = false;
+
+        // Struct body depth, kept so a stray `is_type` outside a generic
+        // reports at its own position rather than at the enclosing scope.
+        int struct_body_depth = 0;
+        int generic_template_capture = 0;
+
         std::unordered_map<std::string, std::unordered_map<std::string, std::int64_t>> enum_definitions;
+
+        struct pending_method_set {
+            std::string struct_template_name;
+            std::string new_struct_name;
+            std::vector<std::vector<token_t>> concrete_type_args;
+        };
+
+        std::vector<pending_method_set> pending_methods;
 
         std::vector<std::string> module_prefix_stack; // current nesting of module names
         std::vector<std::string> imported_modules;    // imported module paths (e.g. "std::math")
@@ -68,7 +90,11 @@ namespace occult {
 
         void shunting_yard_stack_cleanup(std::stack<token_t>& stack_ref, std::vector<std::unique_ptr<cst>>& expr_cst_ref) const;
 
-        bool is_castable(token_t t);
+        bool is_castable(token_t t) const;
+
+        // `expr[i]` begins a cast: a type keyword, or a type parameter of the
+        // generic whose body is being registered.  See parser.cpp.
+        bool is_cast_target(const std::vector<token_t>& expr, std::size_t i) const;
 
         std::vector<std::unique_ptr<cst>> parse_expression(const std::vector<token_t>& expr);
 
@@ -82,6 +108,9 @@ namespace occult {
         std::unique_ptr<cst_assignment> parse_assignment();
 
         std::unique_ptr<cst> parse_datatype();
+        void parse_type_tail(cst* node);
+        std::string generic_struct_name(const std::string& template_name);
+        std::unique_ptr<cst> struct_type(const token_t& at, const std::string& name);
 
         std::unique_ptr<cst_identifier> parse_identifier();
 
@@ -96,6 +125,7 @@ namespace occult {
         std::unique_ptr<cst> parse_compound_assignment_identifier(std::unique_ptr<cst_identifier> to_assign);
 
         std::unique_ptr<cst> parse_keyword(bool nested_function = false);
+        std::unique_ptr<cst> parse_access_statement(std::ptrdiff_t semi, bool calls);
         std::unique_ptr<cst> parse_fnptr_type();  // fn(<types>) [ret] [name]
         std::unique_ptr<cst> parse_fnptr_decl();  // fn(<types>) [ret] name [= expr];
 
@@ -144,12 +174,21 @@ namespace occult {
         std::unique_ptr<cst> parse_import();
 
         std::vector<std::vector<token_t>> parse_type_argument_tokens();
+
+        std::vector<std::vector<token_t>> peek_type_argument_tokens() const;
+
+        std::string mangle_type_args_key(const std::vector<std::vector<token_t>>& concrete_type_args) const;
+
+        std::string best_specialization(const std::string& template_name,
+                                        const std::vector<std::vector<token_t>>& concrete_type_args,
+                                        const std::unordered_map<std::string, generic_template>& templates) const;
         bool type_args_have_generic_params(const std::vector<std::vector<token_t>>& type_args) const;
         std::string mangle_type_token_sequence(const std::vector<token_t>& tokens) const;
 
         std::string instantiate_generic_struct(const std::string& template_name, const std::vector<std::vector<token_t>>& concrete_type_args);
         std::string mangle_generic_struct_name(const std::string& template_name, const std::vector<std::vector<token_t>>& concrete_type_args) const;
 
+        void parse_instance(std::vector<token_t> substituted, const std::string& file, bool is_struct);
         void instantiate_generic_function(const std::string& template_name, const std::vector<std::vector<token_t>>& concrete_type_args);
         void instantiate_methods_for_struct(const std::string& struct_template_name, const std::string& new_struct_name, const std::vector<std::vector<token_t>>& concrete_type_args);
 
