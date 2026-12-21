@@ -40,7 +40,7 @@ echo ""
 # occultc exits with what the program returned, so the exit code no longer
 # says whether the compiler itself was happy. Its own diagnostics all go to
 # stderr and all carry one of these tags.
-DIAG='\[PARSE ERROR\]|\[LINT ERROR\]|\[IR ERR\]|\[OCCULTC\] (Parsing|Linting|Code generation) failed|\[OCCULTC\] (No main function|JIT execution crashed|Could not load)|\[-\] No input file'
+DIAG='\[ERROR\]|\[PARSE ERROR\]|\[LINT ERROR\]|\[IR ERR\]|\[OCCULTC\] (Parsing|Linting|Code generation) failed|\[OCCULTC\] (No main function|JIT execution crashed|Could not load)|\[-\] No input file'
 
 # Test each .occ file in tests directory
 for test_file in tests/*.occ; do
@@ -71,7 +71,7 @@ for test_file in tests/*.occ; do
     
     # Negative tests: first line "// EXPECT-FAIL" means the compiler must reject it
     if head -1 "$test_file" | grep -q "EXPECT-FAIL"; then
-        if echo "$error_output" | grep -qE "$DIAG" && [ $compile_result -ne 124 ]; then
+        if echo "$error_output" | grep -qE "$DIAG" && [ $compile_result -ne 0 ] && [ $compile_result -ne 124 ]; then
             echo -e "${GREEN}PASS${NC} $base_name (rejected as expected)"
             ((passed_tests++))
         else
@@ -305,6 +305,52 @@ else
     echo -e "${YELLOW}SKIP${NC} pe/ (no wine)"
     ((skipped_tests++))
 fi
+
+# Reproducible output: the same source compiles to the same bytes every time,
+# whatever addresses the compiler itself was loaded at.
+for occ_file in tests/test_while.occ tests/stdout/printf_c.occ tests/object/globals_and_init.occ; do
+    [ -e "$occ_file" ] || continue
+    ((total_tests++))
+    o1=$(mktemp); o2=$(mktemp)
+    $OCCULTC -c --format elf -o "$o1" "$occ_file" >/dev/null 2>&1
+    $OCCULTC -c --format elf -o "$o2" "$occ_file" >/dev/null 2>&1
+    if [ -s "$o1" ] && cmp -s "$o1" "$o2"; then
+        echo -e "${GREEN}PASS${NC} reproducible $(basename "$occ_file")"
+        ((passed_tests++))
+    else
+        echo -e "${RED}FAIL${NC} reproducible $(basename "$occ_file")"
+        ((failed_tests++))
+        failed_files+=("reproducible/$(basename "$occ_file")")
+        error_details+=("reproducible/$(basename "$occ_file"): two -c runs wrote different object files")
+    fi
+    rm -f "$o1" "$o2"
+done
+
+# stdout/: the whole of a program's stdout, under the JIT and from -o, has to
+# match the .expected file beside it byte for byte.
+for occ_file in tests/stdout/*.occ; do
+    [ -e "$occ_file" ] || continue
+    base_name=$(basename "$occ_file")
+    expected="${occ_file%.occ}.expected"
+    ((total_tests++))
+    got_jit=$(mktemp); got_bin=$(mktemp); bin=$(mktemp)
+    timeout 20 $OCCULTC "$occ_file" > "$got_jit" 2>/dev/null
+    if $OCCULTC -o "$bin" "$occ_file" >/dev/null 2>&1; then
+        timeout 20 "$bin" > "$got_bin" 2>/dev/null
+    else
+        echo "(could not build)" > "$got_bin"
+    fi
+    if cmp -s "$expected" "$got_jit" && cmp -s "$expected" "$got_bin"; then
+        echo -e "${GREEN}PASS${NC} stdout/$base_name"
+        ((passed_tests++))
+    else
+        echo -e "${RED}FAIL${NC} stdout/$base_name"
+        ((failed_tests++))
+        failed_files+=("stdout/$base_name")
+        error_details+=("stdout/$base_name: stdout differs from $(basename "$expected") under the JIT or from -o")
+    fi
+    rm -f "$got_jit" "$got_bin" "$bin"
+done
 
 # Feature tests. The ones in features/shared/ run on both platforms with
 # the same source and are built both ways on this host: JIT, -o as a
@@ -596,6 +642,22 @@ if command -v as >/dev/null && command -v objcopy >/dev/null && command -v g++ >
     fi
     rm -f "$dump"
 fi
+
+# build/: flags for build tools (-I, --deps). Each script exits 0 when its
+# flag works; it reads the compiler from $OCCULTC.
+for sh in tests/build/*.sh; do
+    [ -e "$sh" ] || continue
+    ((total_tests++))
+    if OCCULTC="$OCCULTC" bash "$sh" >/dev/null 2>&1; then
+        echo -e "${GREEN}PASS${NC} build/$(basename "$sh")"
+        ((passed_tests++))
+    else
+        echo -e "${RED}FAIL${NC} build/$(basename "$sh")"
+        ((failed_tests++))
+        failed_files+=("build/$(basename "$sh")")
+        error_details+=("build/$(basename "$sh"): exited non-zero")
+    fi
+done
 
 echo ""
 echo "========================================"
