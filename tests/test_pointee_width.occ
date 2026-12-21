@@ -1,8 +1,6 @@
 include "../std/stdio.occ"
 
-// A pointer cast is to a 64-bit address, so the width it points at used
-// to be dropped: `$(i8*(p))` read eight bytes and `$(i8*(p)) = v` wrote
-// eight, trampling the seven that followed.
+// A pointer cast keeps the pointee width: `$(i8*(p))` reads and writes one byte.
 fn main() {
   array[4] i64 buf;
   i64 b = i64(@buf[0]);

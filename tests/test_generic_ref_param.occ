@@ -1,7 +1,5 @@
-// Regression: reference (@) parameters whose type is a generic type param
-// (T@) or a generic struct instantiation (Box<T>@). Previously the parser
-// rejected '@' after a generic type at the argument position; only concrete
-// types accepted it. Returns 0 on success.
+// Reference (@) parameters whose type is a type parameter (T@) or a generic
+// struct (Box<T>@). Returns 0 on success.
 include "../std/stdio.occ"
 
 generic<T>

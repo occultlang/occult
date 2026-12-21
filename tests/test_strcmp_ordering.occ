@@ -1,4 +1,4 @@
-// Test strcmp returns proper ordering (BUG 16 fix)
+// Test that strcmp returns the right ordering
 // Expected: return 0 (all 3 checks pass)
 include "../std/strlib.occ"
 
@@ -6,7 +6,7 @@ fn main() i64 {
     i64 pass = 0;
     // equal strings
     if std::strcmp("abc", "abc") == 0 { pass = pass + 1; }
-    // prefix bug fix
+    // a prefix orders before the longer string
     if std::strcmp("ab", "abc") != 0 { pass = pass + 1; }
     if std::strcmp("abc", "ab") != 0 { pass = pass + 1; }
     return pass - 3;

@@ -1,7 +1,6 @@
 // EXIT: 0
-// The shapes a condition cut at each comparison could not see. Each one
-// was wrong before: the `!` vanished, the outer `!= 1` vanished, or a
-// bare value emitted no jump, so its block always ran.
+// Conditions using `!`, a comparison nested inside another comparison, and a
+// bare value as the condition.
 
 fn id(i64 x) i64 { return x; }
 

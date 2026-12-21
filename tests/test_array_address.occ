@@ -58,8 +58,7 @@ fn main() i64 {
         return 1;
     }
 
-    // And the whole point: a frame written through its base and read
-    // back by someone else.
+    // A frame written through its base address and read back elsewhere.
     fill(base, 10, 20, 30);
 
     if frame[0] != 10 {

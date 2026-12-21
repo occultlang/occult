@@ -87,3 +87,5 @@ fn main() {
     std::print_string("Test 3\n");
     return 0;
 }
+
+// PLATFORM: linux (makes Linux system calls directly)

@@ -316,3 +316,5 @@ fn main() {
     std::print_string("\n=== All Tests Completed Successfully! ===\n");
     return 0;
 }
+
+// PLATFORM: linux (makes Linux system calls directly)

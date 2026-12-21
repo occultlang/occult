@@ -1,4 +1,4 @@
-// Test i64(-3.9) = -3 (BUG 9 fix)
+// Test i64(-3.9) = -3
 // Expected: return 0 (all 3 casts correct)
 include "../std/stdio.occ"
 

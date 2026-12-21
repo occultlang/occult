@@ -1,6 +1,9 @@
 // EXPECT-FAIL
+// Assigning a 32-bit integer to a pointer is an error. int64 and uint64 share
+// a pointer's 8-byte slot and are allowed; a narrower integer would truncate
+// an address.
 fn main() {
-    i64 x = 5;
-    i64* p = x;
+    i32 x = 5;
+    i32* p = x;
     return 0;
 }

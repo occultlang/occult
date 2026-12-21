@@ -1,8 +1,7 @@
 include "../std/stdio.occ"
 
-// A string literal is a pointer to its bytes, and every place a value
-// can go should take one. These are the positions that emitted nothing
-// for it, which left whatever consumed the value popping an empty stack.
+// Storing a string literal (a pointer to its bytes) into an array element,
+// through a dereferenced address, and at a computed index.
 
 fn through_a_pointer(i64 slot) {
     $(i64*(slot)) = "through a pointer\n";

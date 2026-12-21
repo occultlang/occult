@@ -110,3 +110,5 @@ fn main() {
     std::print_string("All tests passed!\n");
     return 0;
 }
+
+// PLATFORM: linux (makes Linux system calls directly)

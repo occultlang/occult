@@ -1,6 +1,6 @@
 // EXPECT-FAIL
-// extern struct Name; says C owns the layout, so there is no size to put a
-// value of it in a frame. Only a pointer.
+// `extern struct Name;` has no known layout, so only a pointer to it can be
+// declared, not a value.
 
 extern struct c_handle;
 

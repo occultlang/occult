@@ -20,3 +20,4 @@ fn main() {
 
     return 0;
 }
+// PLATFORM: linux (makes Linux system calls directly)

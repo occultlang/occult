@@ -1,7 +1,5 @@
-// Regression test for stack corruption caused by unused function return values
-// When function calls in a loop don't capture their return values, the return
-// values were being left on the register stack, causing subsequent array
-// operations to read/write at incorrect locations.
+// Function calls whose return values are unused, inside a loop, must not leave
+// values on the register stack and corrupt later array accesses.
 
 include "../std/stdio.occ"
 
@@ -15,8 +13,7 @@ fn main() {
     $node2 = 200;
     $(node2 + 8) = 0;
     
-    // This loop has multiple unused return values from print calls
-    // Previously, these would corrupt the register stack
+    // This loop discards the return values of the print calls
     i64 curr = root;
     loop {
         i64 val = $curr;
@@ -38,7 +35,7 @@ fn main() {
     nodes[0] = root;
     nodes[1] = node2;
     
-    // Read back and verify - this was failing before the fix
+    // Read back and verify
     std::print_string("\n=== Verification ===\n");
     
     i64 addr0 = nodes[0];

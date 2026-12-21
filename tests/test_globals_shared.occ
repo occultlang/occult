@@ -1,6 +1,5 @@
-// Regression: top-level globals are ONE shared storage location, not a
-// per-function copy. Before the fix each function re-initialized its own
-// copy, so cross-function mutation was lost. Returns 0 on success.
+// Top-level globals are one shared location, so a change made in one function
+// is seen in the others. Returns 0 on success.
 include "../std/stdio.occ"
 
 i64 counter = 0;

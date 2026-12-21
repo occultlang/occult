@@ -1,4 +1,4 @@
-// Test float <, >, <=, >= work correctly (BUG H5/H6 fix)
+// Test float <, >, <=, >= comparisons
 // Expected: return 0 (all 7 comparisons pass)
 include "../std/stdio.occ"
 

@@ -1,7 +1,5 @@
-// f64() on something already f64, and f32() on something already f32: the
-// cast arm converted unconditionally, so f64(x) emitted cvtss2sd and read
-// the low four bytes of a double as a single. Prints PASS; the assertions
-// are on the printed text, the wrong answer being -inf rather than close.
+// f64() on an f64 and f32() on an f32 must not convert. Prints PASS; the checks
+// are on the printed text.
 
 include "../std/stdio.occ"
 
@@ -23,9 +21,7 @@ fn main() i64 {
     // The widening and narrowing conversions still have to happen.
     f32 half = 0.5;
     if f64(half) != 0.5  { bad += 1; std::print_string("f32 widened to f64\n"); }
-    // Compared against an f32, not against the literal 0.25: an f32
-    // expression against an f64 literal is a separate bug, and this
-    // test is about the cast rather than about that. See CHANGES.md.
+    // Compared against an f32 rather than the literal 0.25, to test only the cast.
     f64 wide = 0.25;
     f32 quarter = 0.25;
     if f32(wide) != quarter { bad += 1; std::print_string("f64 narrowed to f32\n"); }

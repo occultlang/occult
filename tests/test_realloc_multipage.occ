@@ -1,8 +1,6 @@
-// Regression: realloc must copy correctly when the buffer grows past its
-// initial page. The old byte-stepped copy loop over-read 7 bytes past the
-// source (dereference always moves 8 bytes) and faulted on the page
-// boundary (SIGSEGV on Linux / hang on Windows). Grows to ~2M elements and
-// checks the first and last words survive each move. Returns 0 on success.
+// realloc copies correctly when a buffer grows across pages. The buffer is
+// grown repeatedly and the first and last words are checked after each move.
+// Returns 0 on success.
 include "../std/stdio.occ"
 
 fn main() i64 {

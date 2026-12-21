@@ -1,4 +1,4 @@
-// Test float arithmetic and cast to i64 (BUG H7 related)
+// Test float arithmetic and cast to i64
 // Expected: return 0 (int_sum should be 7)
 include "../std/stdio.occ"
 
