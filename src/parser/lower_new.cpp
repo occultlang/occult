@@ -41,19 +41,8 @@ module __occult_rt {
 
         constexpr const char* alloc_fn = "__occult_rt::alloc";
 
-        // The call inside a declaration's initializer, when the declared variable is
-        // the call's receiver:
-        //
-        //   cst_struct "Q_i64" (num_pointers = 1)
-        //     cst_identifier  "q"
-        //     cst_assignment
-        //       cst_functioncall
-        //         cst_identifier  ".init"     (a leading `.` marks a member call)
-        //         cst_functionargument -> cst_identifier "q"   (the receiver: the declared variable)
-        //         cst_functionargument -> 5
-        //
-        // The parser adds the receiver argument only for a method that takes one, so
-        // this shape also means the call reads the variable before it has a value.
+        // `T* q = q.init(...)`: a declaration whose initializer is a method call on
+        // the variable being declared
         bool is_self_construction(cst* decl, std::string& type_name, std::string& var_name, cst*& call) {
             if (decl->get_type() != cst_type::structure || decl->num_pointers != 1) {
                 return false;

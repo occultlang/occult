@@ -5,19 +5,6 @@
 #include <unordered_set>
 #include "../../lexer/number_parser.hpp"
 
-/*
- * This IR generation is really crappy and disorganized, I will make it
- * organized later on, and I'll probably move to SSA or TAC later on as well,
- * but this is what I can do for now, as I want to make actual progress on the
- * language, but we can still do some stack optimisations we can use this paper
- * (http://www.rigwit.co.uk/thesis/chap-5.pdf) as an example, and other theories
- * too.
- */
-
-// use string(s) to determine the current exit, entry, etc labels
-
-// add other cases to array declaration for types
-
 namespace occult {
     ir_function ir_gen::generate_function(cst_function* func_node) {
         ir_function function;
@@ -84,6 +71,10 @@ namespace occult {
             case cst_type::identifier:
                 {
                     function.name = c->content;
+                    error_function = c->content;
+                    if (func_node->line != 0) {
+                        error_at = func_node;
+                    }
 
                     break;
                 }
@@ -492,7 +483,6 @@ namespace occult {
             }
         case cst_type::unary_plus_operator:
             {
-                // just purely syntax
                 break;
             }
         case cst_type::unary_minus_operator:
@@ -580,7 +570,35 @@ namespace occult {
         return has_deref ? t : std::nullopt;
     }
 
-    std::optional<std::string> ir_gen::member_access_type(ir_function& function, cst* node) {
+    // a struct's field by name, looking inside union { ... } groups too
+    static std::string member_cst_type_name_impl(cst* member);
+
+    static cst* struct_field(cst* structure, const std::string& name) {
+        // array[N] T name: the name sits under the element's node
+        auto array_named = [&](cst* mc) {
+            return mc->get_type() == cst_type::array && !mc->get_children().empty() &&
+                   !mc->get_children().front()->get_children().empty() &&
+                   mc->get_children().front()->get_children().front()->content == name;
+        };
+        for (const auto& mc : structure->get_children()) {
+            if (array_named(mc.get())) {
+                return mc.get();
+            }
+            if (mc->get_type() == cst_type::union_group) {
+                for (const auto& um : mc->get_children()) {
+                    if (!um->get_children().empty() && um->get_children().front()->content == name) {
+                        return um.get();
+                    }
+                }
+            }
+            else if (!mc->get_children().empty() && mc->get_children().front()->content == name) {
+                return mc.get();
+            }
+        }
+        return nullptr;
+    }
+
+    std::optional<std::string> ir_gen::member_access_type(ir_function& function, cst* node, bool any_type) {
         const auto& kids = node->get_children();
         if (kids.size() < 2) {
             return std::nullopt;
@@ -608,17 +626,21 @@ namespace occult {
                 return std::nullopt;
             }
             last = std::nullopt;
-            for (const auto& mc : st->second->get_children()) {
-                if (mc->get_children().empty() || mc->get_children().front()->content != kids[ci]->content) {
-                    continue;
+            if (cst* field = struct_field(st->second, kids[ci]->content)) {
+                switch (field->get_type()) {
+                // an f64* field holds an address, not a float
+                case cst_type::float32_datatype: if (field->num_pointers == 0) last = "float32"; break;
+                case cst_type::float64_datatype: if (field->num_pointers == 0) last = "float64"; break;
+                case cst_type::structure:        cur = field->content; break;
+                case cst_type::int8_datatype: case cst_type::int16_datatype: case cst_type::int32_datatype: case cst_type::int64_datatype:
+                case cst_type::uint8_datatype: case cst_type::uint16_datatype: case cst_type::uint32_datatype: case cst_type::uint64_datatype: {
+                    if (any_type && field->num_pointers == 0) {
+                        last = member_cst_type_name_impl(field);
+                    }
+                    break;
                 }
-                switch (mc->get_type()) {
-                case cst_type::float32_datatype: last = "float32"; break;
-                case cst_type::float64_datatype: last = "float64"; break;
-                case cst_type::structure:        cur = mc->content; break;
                 default:                         last = std::nullopt; break;
                 }
-                break;
             }
         }
         return last;
@@ -1007,8 +1029,10 @@ namespace occult {
             return;
         }
 
+        // with no type from context a literal has its own: the function's return
+        // type would turn `10` in `if c == 10` into a string or a struct pointer
         if (!type.has_value() || type.value().empty()) {
-            type = function.type.empty() ? "int64" : function.type;
+            type = c->get_type() == cst_type::float_literal ? "float64" : "int64";
         }
 
         if (custom_type_map.contains(type.value())) {
@@ -1086,11 +1110,24 @@ namespace occult {
                 }
             case ir_typename::string:
                 {
-                    function.code.emplace_back(op_push, from_numerical_string<std::string>(c->content));
+                    // a number where a string is expected is an address: `s == 0` is the null check
+                    if (c->get_type() == cst_type::number_literal) {
+                        function.code.emplace_back(op_push, from_numerical_string<std::int64_t>(c->content));
+                    }
+                    else {
+                        function.code.emplace_back(op_push, from_numerical_string<std::string>(c->content));
+                    }
 
                     break;
                 }
             }
+        }
+        else if (c->get_type() == cst_type::number_literal) {
+            // a string (`str`), a pointer or a struct: the literal is a plain number
+            function.code.emplace_back(op_push, from_numerical_string<std::int64_t>(c->content));
+        }
+        else if (c->get_type() == cst_type::float_literal) {
+            function.code.emplace_back(op_push, from_numerical_string<double>(c->content));
         }
         else {
             // assume struct type
@@ -1222,6 +1259,125 @@ namespace occult {
         return argi;
     }
 
+    // `Type::method` for a receiver of `self_type`, or the same method in a module
+    // (`std::string::at`); empty when there is none
+    std::string ir_gen::method_for(std::string self_type, const std::string& method) {
+        if (self_type.ends_with("_ptr")) {
+            self_type = self_type.substr(0, self_type.size() - 4);
+        }
+        if (self_type.ends_with("_reference")) {
+            self_type = self_type.substr(0, self_type.size() - 10);
+        }
+        const std::string direct_candidate = self_type + "::" + method;
+        if (func_map.contains(direct_candidate)) {
+            return direct_candidate;
+        }
+        const std::string qualified = "::" + direct_candidate;
+        std::string best;
+        for (const auto& [fname, _] : func_map) {
+            if (fname.ends_with(qualified) && (best.empty() || fname < best)) {
+                best = fname;
+            }
+        }
+        return best;
+    }
+
+    // the type of a variable, literal, cast, field or call, without generating it;
+    // empty when unknown
+    std::string ir_gen::expression_type(ir_function& function, cst* root) {
+        switch (root->get_type()) {
+        case cst_type::identifier:
+            if (auto it = local_variable_map[function].find(root->content); it != local_variable_map[function].end()) {
+                return it->second;
+            }
+            return "";
+        case cst_type::stringliteral:
+            return "string";
+        case cst_type::cast_to_datatype:
+            return root->content;
+        case cst_type::arrayaccess: {
+            // a[i]: an array's element type, or a pointer's pointee
+            const auto& kids = root->get_children();
+            if (kids.size() == 2 && kids.front()->get_type() == cst_type::memberaccess) {
+                // s.items[i]: a field's type names its element, for an
+                // inline array and a pointer alike
+                std::string t = expression_type(function, kids.front().get());
+                if (const auto cut = t.find(kStructPtrSuffix); cut != std::string::npos) {
+                    t = t.substr(0, cut);
+                }
+                return t;
+            }
+            if (kids.empty() || kids.front()->get_type() != cst_type::identifier || kids.size() > 2) {
+                return "";
+            }
+            const std::string& base = kids.front()->content;
+            if (auto a = local_array_map[function].find(base); a != local_array_map[function].end()) {
+                return a->second;
+            }
+            if (auto v = local_variable_map[function].find(base); v != local_variable_map[function].end()) {
+                std::string t = v->second;
+                if (t.ends_with("_reference")) t = t.substr(0, t.size() - 10);
+                if (t.ends_with(kStructPtrSuffix)) return t.substr(0, t.size() - std::char_traits<char>::length(kStructPtrSuffix));
+            }
+            return "";
+        }
+        case cst_type::memberaccess: {
+            // walk the fields from the base's type; each struct step continues the walk
+            const auto& kids = root->get_children();
+            if (kids.size() < 2) {
+                return "";
+            }
+            std::string cur = expression_type(function, kids.front().get());
+            for (std::size_t ci = 1; ci < kids.size(); ++ci) {
+                if (cur.ends_with(kStructPtrSuffix)) {
+                    cur = cur.substr(0, cur.size() - std::char_traits<char>::length(kStructPtrSuffix));
+                }
+                if (cur.ends_with("_reference")) {
+                    cur = cur.substr(0, cur.size() - 10);
+                }
+                auto st = custom_type_map.find(cur);
+                if (st == custom_type_map.end()) {
+                    return "";
+                }
+                std::string next;
+                if (cst* mc = struct_field(st->second, kids[ci]->content)) {
+                    next = member_cst_type_name(mc);
+                }
+                if (next.empty()) {
+                    return "";
+                }
+                if (const auto cut = next.find("_stuct_ptr"); cut != std::string::npos) {
+                    // a pointer field, as the struct layout names it
+                    next = next.substr(0, cut) + kStructPtrSuffix;
+                }
+                cur = next == "str" ? "string" : next;
+            }
+            return cur;
+        }
+        case cst_type::functioncall: {
+            const auto& kids = root->get_children();
+            if (kids.empty()) {
+                return "";
+            }
+            std::string callee = kids.front()->content;
+            if (callee.starts_with(".") && kids.size() > 1) {
+                const auto recv = cst::cast_raw<cst_functionarg>(kids.at(1).get());
+                if (!recv || recv->get_children().empty()) {
+                    return "";
+                }
+                const std::string recv_type = expression_type(function, recv->get_children().back().get());
+                callee = recv_type.empty() ? "" : method_for(recv_type, callee.substr(1));
+            }
+            if (auto f = func_map.find(callee); f != func_map.end()) {
+                return f->second.type;
+            }
+            return "";
+        }
+        default:
+            return "";
+        }
+    }
+
     void ir_gen::generate_call_itself(ir_function& function, cst* c, bool result_used) {
         const auto node = cst::cast_raw<cst_functioncall>(c);
 
@@ -1268,7 +1424,21 @@ namespace occult {
         const auto identifier = cst::cast_raw<cst_identifier>(node->get_children().front().get()); // name of call
         std::string resolved_call_name = identifier->content;
 
-        // `.name(self, ...)`: a method of self's struct, else a fn-pointer field of it
+        auto resolve_method = [&](const std::string& self_type) {
+            if (auto name = method_for(self_type, resolved_call_name.substr(1)); !name.empty()) {
+                resolved_call_name = name;
+            }
+        };
+
+        // `<expr>.name(...)`: the receiver is an expression, so its type comes from what it is
+        const auto first_arg = node->get_children().size() > 1 ? cst::cast_raw<cst_functionarg>(node->get_children().at(1).get()) : nullptr;
+        cst* receiver_root = (first_arg && !first_arg->get_children().empty()) ? first_arg->get_children().back().get() : nullptr;
+        if (!resolved_call_name.empty() && resolved_call_name.front() == '.' && receiver_root
+            && receiver_root->get_type() != cst_type::identifier) {
+            if (const std::string receiver_type = expression_type(function, receiver_root); !receiver_type.empty()) {
+                resolve_method(receiver_type);
+            }
+        }
         if (!resolved_call_name.empty() && resolved_call_name.front() == '.' && node->get_children().size() > 1) {
             const auto self_arg = cst::cast_raw<cst_functionarg>(node->get_children().at(1).get());
             if (self_arg && !self_arg->get_children().empty() && self_arg->get_children().front()->get_type() == cst_type::identifier) {
@@ -1282,31 +1452,14 @@ namespace occult {
                     if (self_type.ends_with("_reference")) {
                         self_type = self_type.substr(0, self_type.size() - 10);
                     }
-                    const std::string direct_candidate = self_type + "::" + resolved_call_name.substr(1);
-
-                    if (func_map.contains(direct_candidate)) {
-                        resolved_call_name = direct_candidate;
-                    }
-                    else {
-                        for (const auto& [fname, _] : func_map) {
-                            if (fname.size() >= direct_candidate.size() && fname.compare(fname.size() - direct_candidate.size(), direct_candidate.size(), direct_candidate) == 0) {
-                                resolved_call_name = fname;
-                                break;
-                            }
-                        }
-                    }
+                    resolve_method(self_type);
 
                     auto struct_it = resolved_call_name.front() == '.' && !func_map.contains(resolved_call_name) ? custom_type_map.find(self_type) : custom_type_map.end();
                     if (struct_it != custom_type_map.end()) {
                         const std::string field_name = resolved_call_name.substr(1);
                         std::string field_fnptr_sig;
-                        for (const auto& field_node : struct_it->second->get_children()) {
-                            if (field_node->get_children().empty()) continue;
-                            if (field_node->get_children().front()->content != field_name) continue;
-                            if (!field_node->fnptr_sig.empty()) {
-                                field_fnptr_sig = field_node->fnptr_sig;
-                                break;
-                            }
+                        if (cst* field_node = struct_field(struct_it->second, field_name); field_node && !field_node->fnptr_sig.empty()) {
+                            field_fnptr_sig = field_node->fnptr_sig;
                         }
 
                         if (!field_fnptr_sig.empty()) {
@@ -1438,7 +1591,6 @@ namespace occult {
                     bool has_float_literal = false;
                     bool has_float_var = false;
                     bool has_float_member_access = false;
-                    bool has_unary_minus = false;
                     std::string float_lit_content;
                     std::string float_var_name;
                     std::string float_member_type;
@@ -1447,9 +1599,6 @@ namespace occult {
                         if (child->get_type() == cst_type::float_literal) {
                             has_float_literal = true;
                             float_lit_content = child->content;
-                        }
-                        else if (child->get_type() == cst_type::unary_minus_operator) {
-                            has_unary_minus = true;
                         }
                         else if (child->get_type() == cst_type::identifier) {
                             auto var_it = local_variable_map[function].find(child->content);
@@ -1484,53 +1633,64 @@ namespace occult {
                         }
                     }
 
-                    if (has_float_literal && c_abi) {
-                        generate_common(function, arg_node, std::string("float64"));
-                        ++arg_location;
-                        continue;
+                    // an integer cast or a comparison at the root makes the argument a whole number
+                    cst* root = arg_node->get_children().empty() ? nullptr : arg_node->get_children().back().get();
+                    bool integer_root = false;
+                    bool float_cast_root = false;
+                    // a call returning a float: the call is the argument's only node
+                    std::string float_call_type;
+                    if (root && root->get_type() == cst_type::functioncall && arg_node->get_children().size() == 1) {
+                        const std::string rt = expression_type(function, root);
+                        if (rt == "float32" || rt == "float64") {
+                            float_call_type = rt;
+                        }
                     }
-                    if ((has_float_var || has_float_member_access) && c_abi) {
-                        const std::string& t = has_float_var
-                            ? local_variable_map[function][float_var_name]
-                            : float_member_type;
+                    if (root) {
+                        switch (root->get_type()) {
+                        case cst_type::cast_to_datatype:
+                            float_cast_root = root->num_pointers == 0 && (root->content == "float32" || root->content == "float64" ||
+                                                                          root->content == "f32" || root->content == "f64");
+                            integer_root = !float_cast_root;
+                            break;
+                        case cst_type::equals_operator:
+                        case cst_type::not_equals_operator:
+                        case cst_type::greater_than_operator:
+                        case cst_type::less_than_operator:
+                        case cst_type::greater_than_or_equal_operator:
+                        case cst_type::less_than_or_equal_operator:
+                        case cst_type::and_operator:
+                        case cst_type::or_operator:
+                        case cst_type::unary_not_operator:
+                            integer_root = true;
+                            break;
+                        default:
+                            break;
+                        }
+                    }
+
+                    if (float_cast_root || !float_call_type.empty() || (!integer_root && (has_float_literal || has_float_var || has_float_member_access))) {
+                        // the whole expression, as a double: an f32 alone stays f32 and is
+                        // promoted, as C does before a variadic call
+                        std::string t = "float64";
+                        if (float_cast_root) {
+                            t = (root->content == "float32" || root->content == "f32") ? "float32" : "float64";
+                        }
+                        else if (!float_call_type.empty()) {
+                            t = float_call_type;
+                        }
+                        else if (!has_float_literal && has_float_var && !has_float_member_access) {
+                            t = local_variable_map[function][float_var_name];
+                        }
+                        else if (!has_float_literal && !has_float_var && has_float_member_access) {
+                            t = float_member_type;
+                        }
                         generate_common(function, arg_node, t);
-                        // C promotes a float argument to double before a variadic call
                         if (t == "float32") {
                             function.code.emplace_back(op_cast, std::string("f64"), std::string("float32"));
                         }
-                        ++arg_location;
-                        continue;
-                    }
-
-                    if (has_float_literal) {
-                        // Convert the float literal directly to double bits as int64
-                        double dval = from_numerical_string<double>(float_lit_content);
-                        if (has_unary_minus) {
-                            dval = -dval;
+                        if (!c_abi) {
+                            function.code.emplace_back(op_bitcast, std::string("int64"), std::string("float64"));
                         }
-                        std::int64_t bits = std::bit_cast<std::int64_t>(dval);
-                        function.code.emplace_back(op_push, bits);
-                        ++arg_location;
-                        continue;
-                    }
-                    else if (has_float_var) {
-                        std::string var_float_type = local_variable_map[function][float_var_name];
-                        generate_common(function, arg_node, var_float_type);
-                        if (var_float_type == "float32") {
-                            function.code.emplace_back(op_cast, std::string("f64"), std::string("float32"));
-                        }
-                        function.code.emplace_back(op_bitcast, std::string("int64"), std::string("float64"));
-                        ++arg_location;
-                        continue;
-                    }
-                    else if (has_float_member_access) {
-                        // Load the struct member (goes into SIMD pool);
-                        // if f32 promote to f64 first, then bitcast to int64
-                        generate_common(function, arg_node, float_member_type);
-                        if (float_member_type == "float32") {
-                            function.code.emplace_back(op_cast, std::string("f64"), std::string("float32"));
-                        }
-                        function.code.emplace_back(op_bitcast, std::string("int64"), std::string("float64"));
                         ++arg_location;
                         continue;
                     }
@@ -1820,7 +1980,7 @@ namespace occult {
                         }
                         break;
                     case cst_type::memberaccess:
-                        t = member_access_type(function, tok);
+                        t = member_access_type(function, tok, true);
                         break;
                     case cst_type::identifier:
                         if (auto vm = local_variable_map.find(function); vm != local_variable_map.end()) {
@@ -2317,7 +2477,7 @@ namespace occult {
         }
     }
 
-    // b1 is break, l1 is loop start (disorganized names cuz function rewrite)
+    // B1 is the break label, L1 the loop start
 
     void ir_gen::generate_loop(ir_function& function, cst_loopstmt* loop_node) {
         auto L1 = create_label();
@@ -2376,7 +2536,6 @@ namespace occult {
             {
                 const auto identifier = cst::cast_raw<cst_identifier>(first_node->get_children().front().get()); // name
                 const auto assignment = cst::cast_raw<cst_assignment>(first_node->get_children().back().get());
-                // expression stuff
                 if (assignment->get_children().front()->get_type() == cst_type::cast_to_datatype) {
                     const auto casting_datatype = cst::cast_raw<cst_cast_to_datatype>(assignment->get_children().front().get());
                     generate_common_generic<std::int64_t>(function, casting_datatype);
@@ -2835,7 +2994,9 @@ namespace occult {
                         pointee == "uint8" || pointee == "uint16" || pointee == "uint32" || pointee == "uint64" ||
                         pointee == "float32" || pointee == "float64" ||
                         pointee == "bool"  || pointee == "char"   || pointee == "str"    || pointee == "string";
-                    if (primitive_pointee) {
+                    // a struct pointee too: `ps[i]` is then the element's address
+                    const auto pointee_struct = custom_type_map.find(pointee);
+                    if (primitive_pointee || (pointee_struct != custom_type_map.end() && pointee_struct->second->get_type() == cst_type::structure)) {
                         pointer_base = true;
                     }
                 }
@@ -2884,7 +3045,7 @@ namespace occult {
                 switch (c->get_type()) {
                 case cst_type::number_literal:
                     {
-                        handle_push_types(function, c, local_array_map[function][identifier->content]);
+                        handle_push_types(function, c, std::string("int64")); // an index is a whole number, whatever the elements are
 
                         break;
                     }
@@ -2966,9 +3127,15 @@ namespace occult {
 
                         break;
                     }
+                case cst_type::memberaccess: // a[s.i]
+                    {
+                        generate_member_access(function, cst::cast_raw<cst_memberaccess>(c));
+
+                        break;
+                    }
                 default:
                     {
-                        generate_arith_and_bitwise_operators(function, c, local_array_map[function][identifier->content]);
+                        generate_arith_and_bitwise_operators(function, c, "int64");
 
                         break;
                     }
@@ -3084,22 +3251,19 @@ namespace occult {
                 switch (c->get_type()) {
                 case cst_type::number_literal:
                     {
-                        handle_push_types(function, c, local_array_map[function][array_name->content]);
-                        // function.code.emplace_back(op_mark_for_array_access);
+                        handle_push_types(function, c, std::string("int64")); // an index is a whole number, whatever the elements are
 
                         break;
                     }
                 case cst_type::identifier:
                     {
                         function.code.emplace_back(op_load, c->content);
-                        // function.code.emplace_back(op_mark_for_array_access);
 
                         break;
                     }
                 case cst_type::functioncall:
                     {
                         generate_function_call(function, c);
-                        // function.code.emplace_back(op_mark_for_array_access);
 
                         break;
                     }
@@ -3160,14 +3324,12 @@ namespace occult {
                 case cst_type::arrayaccess:
                     {
                         generate_array_access(function, cst::cast_raw<cst_arrayaccess>(c));
-                        // function.code.emplace_back(op_mark_for_array_access);
 
                         break;
                     }
                 default:
                     {
-                        generate_arith_and_bitwise_operators(function, c, local_array_map[function][array_name->content]);
-                        // function.code.emplace_back(op_mark_for_array_access);
+                        generate_arith_and_bitwise_operators(function, c, "int64");
 
                         break;
                     }
@@ -3183,7 +3345,6 @@ namespace occult {
                 }
                 for (const auto& c : assignment->get_children()) {
                     switch (c->get_type()) {
-                    /* ADD OTHER TYPES AND CASES TO THIS */
                     case cst_type::charliteral:
                         {
                         handle_push_types(function, c.get(), local_array_map[function][array_name->content]);
@@ -3247,6 +3408,27 @@ namespace occult {
     }
 
     void ir_gen::generate_struct_decl(ir_function& function, cst_struct* struct_node) {
+        // `__var name = expr;` from a rewrite: the type is the expression's
+        if (struct_node->content == "__auto" && struct_node->get_children().size() > 1) {
+            cst* assign = struct_node->get_children().back().get();
+            std::string t = assign->get_children().empty() ? "" : expression_type(function, assign->get_children().back().get());
+            if (t.ends_with("_reference")) {
+                t = t.substr(0, t.size() - 10);
+            }
+            if (t.ends_with(kStructPtrSuffix)) {
+                t = t.substr(0, t.size() - std::char_traits<char>::length(kStructPtrSuffix));
+                struct_node->num_pointers = 1;
+            }
+            if (t.empty() || !custom_type_map.contains(t)) {
+                const std::string& var = struct_node->get_children().front()->content;
+                if (var.starts_with("__it_")) {
+                    throw std::runtime_error("`for ... in` can't loop over this: it loops over a range `a..b`, an array declared in the "
+                                             "function, or a value with an iter() method (Vector, string, or your own `fn T::iter`)");
+                }
+                throw std::runtime_error("can't tell the type of `" + var + "`; assign the value to a variable of a named type first");
+            }
+            struct_node->content = t;
+        }
         if (custom_type_map.contains(struct_node->content) && custom_type_map[struct_node->content]->get_type() == cst_type::enumeration) {
             const auto id = struct_node->get_children().front().get();
             local_variable_map[function][id->content] = "int64";
@@ -3271,12 +3453,11 @@ namespace occult {
         function.code.emplace_back(op_struct_decl, struct_type);
 
         if (struct_node->get_children().size() > 1) {
-            // assignment
             const auto id = struct_node->get_children().front().get();        // identifier
             const auto assignment = struct_node->get_children().back().get(); // assignment expression
 
             local_variable_map[function][id->content] = struct_type;
-            function.code.emplace_back(op_struct_store, id->content);
+            function.code.emplace_back(op_struct_store, id->content, std::string("decl")); // the slot only
 
             generate_common_generic<std::int64_t>(function, assignment);
 
@@ -3285,8 +3466,9 @@ namespace occult {
         else {
             const auto id = struct_node->get_children().front().get(); // identifier
 
-            function.code.emplace_back(op_struct_store, id->content);
-            // register the variable in the local variable map
+            // `decl`: allocate the slot without taking a value, whatever else
+            // is on the stack (a deferred block can run with values pending)
+            function.code.emplace_back(op_struct_store, id->content, std::string("decl"));
             local_variable_map[function][id->content] = struct_type;
         }
     }
@@ -3387,7 +3569,8 @@ namespace occult {
 
                 // find field type in current struct, descending through union groups
                 std::string next_type;
-                auto field_type_in = [this, &field_name](cst* parent) -> std::string {
+                std::size_t field_pointers = 0;
+                auto field_type_in = [this, &field_name, &field_pointers](cst* parent) -> std::string {
                     std::function<std::string(cst*)> go = [&](cst* p) -> std::string {
                         for (const auto& mc : p->get_children()) {
                             cst* probe = mc.get();
@@ -3407,6 +3590,7 @@ namespace occult {
                             }
                             if (!probe->get_children().empty()
                                 && probe->get_children().front()->content == field_name) {
+                                field_pointers = probe->num_pointers;
                                 return member_cst_type_name(probe);
                             }
                         }
@@ -3414,13 +3598,17 @@ namespace occult {
                     };
                     return go(parent);
                 };
-                if (auto st = custom_type_map.find(cur_type); st != custom_type_map.end()) {
+                const auto ptr_cut = cur_type.find("_stuct_ptr"); // reached through a pointer field
+                if (auto st = custom_type_map.find(cur_type.substr(0, ptr_cut)); st != custom_type_map.end()) {
                     next_type = field_type_in(st->second);
                 }
 
                 function.code.emplace_back(last ? op_member_addr : op_member_access, field_name);
-                function.code.back().owner = cur_type;
+                // the struct's own name, so the field isn't looked up by name
+                // among every struct that has one like it
+                function.code.back().owner = cur_type.substr(0, ptr_cut);
                 cur_type = next_type;
+                lvalue_field_pointers = last ? field_pointers : 0;
             }
             return cur_type;
         }
@@ -3429,7 +3617,23 @@ namespace occult {
             auto& ch = node->get_children();
             if (ch.empty()) return "";
             // base address of the array (first element)
+            lvalue_field_pointers = 0;
             std::string elem_type = generate_lvalue_addr(function, ch[0].get());
+            if (ch[0]->get_type() == cst_type::memberaccess && lvalue_field_pointers > 0) {
+                // s.p[i] with a pointer field: index from the pointer's value,
+                // not from the field's own address
+                const std::size_t depth = lvalue_field_pointers;
+                emit_load_through_addr(function, "int64");
+                if (depth > 1) {
+                    elem_type = "int64"; // the elements are pointers themselves
+                }
+                else if (const auto cut = elem_type.find("_stuct_ptr"); cut != std::string::npos) {
+                    elem_type = elem_type.substr(0, cut); // P* ps: the elements are P
+                }
+                else if (elem_type == "str") {
+                    elem_type = "string";
+                }
+            }
 
             std::size_t last_idx = ch.size();
             for (std::size_t i = ch.size(); i-- > 1; ) {
@@ -3443,6 +3647,9 @@ namespace occult {
                     break;
                 case cst_type::identifier:
                     function.code.emplace_back(op_load, c->content);
+                    break;
+                case cst_type::memberaccess: // a[s.i]
+                    generate_member_access(function, cst::cast_raw<cst_memberaccess>(c));
                     break;
                 default:
                     generate_common_generic<std::int64_t>(function, c);
@@ -3507,7 +3714,6 @@ namespace occult {
         }
     }
 
-    // member function wrapper around member_cst_type_name_impl
     std::string ir_gen::member_cst_type_name(cst* member) {
         return member_cst_type_name_impl(member);
     }
@@ -3567,14 +3773,8 @@ namespace occult {
                 }
                 owners[ci] = cur;
                 std::string next;
-                for (const auto& mc : st->second->get_children()) {
-                    if (mc->get_children().empty() || mc->get_children().front()->content != chain[ci]) {
-                        continue;
-                    }
-                    if (mc->get_type() == cst_type::structure) {
-                        next = mc->content;
-                    }
-                    break;
+                if (cst* mc = struct_field(st->second, chain[ci]); mc && mc->get_type() == cst_type::structure) {
+                    next = mc->content;
                 }
                 cur = next;
             }
@@ -3622,27 +3822,22 @@ namespace occult {
                 if (map_it != custom_type_map.end()) {
                     cst* current_struct = map_it->second;
                     for (size_t ci = 0; ci < member_chain.size(); ci++) {
-                        for (const auto& mc : current_struct->get_children()) {
-                            if (!mc->get_children().empty() && mc->get_children().front()->content == member_chain[ci]) {
-                                if (ci == member_chain.size() - 1) {
-                                    switch (mc->get_type()) {
-                                    case cst_type::float32_datatype:
-                                        member_type = "float32";
-                                        break;
-                                    case cst_type::float64_datatype:
-                                        member_type = "float64";
-                                        break;
-                                    default:
-                                        break;
-                                    }
-                                }
-                                else if (mc->get_type() == cst_type::structure) {
-                                    auto nested_it = custom_type_map.find(mc->content);
-                                    if (nested_it != custom_type_map.end()) {
-                                        current_struct = nested_it->second;
-                                    }
-                                }
-                                break;
+                        cst* mc = struct_field(current_struct, member_chain[ci]);
+                        if (!mc || mc->get_type() == cst_type::array) {
+                            break;
+                        }
+                        if (ci == member_chain.size() - 1 && mc->num_pointers == 0) {
+                            if (mc->get_type() == cst_type::float32_datatype) {
+                                member_type = "float32";
+                            }
+                            else if (mc->get_type() == cst_type::float64_datatype) {
+                                member_type = "float64";
+                            }
+                        }
+                        else if (mc->get_type() == cst_type::structure) {
+                            auto nested_it = custom_type_map.find(mc->content);
+                            if (nested_it != custom_type_map.end()) {
+                                current_struct = nested_it->second;
                             }
                         }
                     }
@@ -3704,6 +3899,9 @@ namespace occult {
         const std::size_t my_defer_depth = defer_bodies.size() - 1;
 
         for (const auto& c : block_node->get_children()) {
+            if (c->line != 0) {
+                error_at = c.get();
+            }
             switch (c->get_type()) {
             case cst_type::int8_datatype:
             case cst_type::int16_datatype:
@@ -3830,7 +4028,6 @@ namespace occult {
                 }
             case cst_type::dereference:
                 {
-                    // i think this shgould be good enough
                     auto node = c.get();
 
                     auto expr = cst::cast_raw<cst_generic_expr>(node->get_children().front().get());
@@ -4250,7 +4447,7 @@ namespace occult {
             return functions;
         }
         catch (std::exception& e) {
-            std::cerr << RED << e.what() << RESET << std::endl;
+            report_failure(e);
             return std::vector<ir_function>();
         }
     }
@@ -4320,7 +4517,8 @@ namespace occult {
                     default: break;
                     }
                     if (c->get_children().size() == 1 && custom_type_map.contains(c->content) && custom_type_map[c->content]->get_type() == cst_type::enumeration) {
-                        ir_s.members.emplace_back("int64", c->get_children().front()->content, group);
+                        const auto width = enum_storage_type.find(custom_type_map[c->content]);
+                        ir_s.members.emplace_back(width != enum_storage_type.end() ? width->second : std::string("int64"), c->get_children().front()->content, group);
                         return;
                     }
                     if (c->get_children().size() == 1) {
@@ -4374,8 +4572,22 @@ namespace occult {
             return structs;
         }
         catch (std::exception& e) {
-            std::cerr << RED << e.what() << RESET << std::endl;
+            report_failure(e);
             return std::vector<ir_struct>();
         }
+    }
+
+    // `[ERROR] file:line:col: message  (in function 'f')`, as lint errors print
+    void ir_gen::report_failure(const std::exception& e) {
+        lowering_failed = true;
+        std::cerr << RED << "[ERROR] " << RESET;
+        if (error_at != nullptr && error_at->line != 0) {
+            std::cerr << (error_at->file ? *error_at->file : input_file) << ':' << error_at->line << ':' << error_at->column << ": ";
+        }
+        std::cerr << e.what();
+        if (!error_function.empty()) {
+            std::cerr << "  (in function '" << error_function << "')";
+        }
+        std::cerr << std::endl;
     }
 } // namespace occult

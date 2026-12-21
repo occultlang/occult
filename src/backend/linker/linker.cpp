@@ -14,8 +14,7 @@ namespace occult {
 
         auto main_it = function_locs.find("main");
         if (main_it == function_locs.end()) {
-            std::cerr << RED << "[LINKER ERROR] No 'main' function found\n" << RESET;
-            return;
+            throw std::runtime_error("no `main` function: an executable needs one (a library exports with `export fn`)");
         }
 
         const bool dynamic = !imports.empty();
@@ -195,8 +194,7 @@ namespace occult {
 
         auto main_it = function_locs.find("main");
         if (main_it == function_locs.end()) {
-            std::cerr << RED << "[LINKER ERROR] No 'main' function found\n" << RESET;
-            return;
+            throw std::runtime_error("no `main` function: an executable needs one (a library exports with `export fn`)");
         }
 
         auto init_it = function_locs.find("__global_init");

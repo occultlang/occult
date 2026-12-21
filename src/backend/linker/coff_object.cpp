@@ -1,4 +1,5 @@
 #include "coff_object.hpp"
+#include "output_file.hpp"
 #include <algorithm>
 #include <cstring>
 #include <fstream>
@@ -349,11 +350,7 @@ namespace occult {
         put<std::uint32_t>(out, static_cast<std::uint32_t>(str.bytes.size()) + 4);
         out.insert(out.end(), str.bytes.begin(), str.bytes.end());
 
-        std::ofstream f(filename, std::ios::binary);
-        if (!f) {
-            std::cerr << RED << "[OBJECT ERROR] cannot write " << filename << "\n" << RESET;
-            return;
-        }
+        std::ofstream f = open_output(filename);
         f.write(reinterpret_cast<const char*>(out.data()),
                 static_cast<std::streamsize>(out.size()));
 

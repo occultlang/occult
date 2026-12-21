@@ -18,6 +18,9 @@
 #include "code_analysis/linter.hpp"
 #include "lexer/lexer.hpp"
 #include "parser/cst.hpp"
+
+// shown by --version; std's release is tagged to match
+static constexpr const char* occult_version = "3.1.0-alpha";
 #include "parser/error_builtin.hpp"
 #include "parser/lower_new.hpp"
 #include "parser/parser.hpp"
@@ -236,6 +239,7 @@ void display_help() {
     std::cout << "Usage: occultc [options] <source.occ>\n"
               << "Info: Occult defaults to its JIT mode.\n"
               << "Options:\n"
+              << "  -v,   --version           Show the compiler's version\n"
               << "  -t,   --time              Show compilation time per stage\n"
               << "  -d,   --debug             Enable debug mode (implies --time)\n"
               << "  -o,   --output <file>     Output native binary: static when it calls no\n"
@@ -260,7 +264,7 @@ void display_help() {
                  "                            of a coff object. For a toolchain that\n"
                  "                            names its own libraries, such as\n"
                  "                            mingw-w64, whose ld warns about them\n"
-              << "        --warnings        Show the linter's warnings (hidden by\n"
+              << "        --warnings          Show the linter's warnings (hidden by\n"
               << "                            default; `-Wall` is accepted too).\n"
               << "                            Errors are always shown; this only\n"
               << "                            controls [LINT WARN] output\n"
@@ -269,6 +273,10 @@ void display_help() {
               << "                            names it and anchors include/import paths\n"
               << "        --index             With --check: print every declaration and every\n"
               << "                            resolved use, one JSON object per line (for editors)\n"
+              << "  -I <dir>                  Another directory `include` and `import`\n"
+              << "                            search. Repeatable; -Idir works too\n"
+              << "        --deps <file>       Write every source file the program reads\n"
+              << "                            to <file>, one per line (for build tools)\n"
               << "  -h,   --help              Show this message\n";
 }
 
@@ -279,6 +287,21 @@ void display_help() {
 #endif
 
 int main(int argc, char* argv[]) {
+    {
+        std::error_code ec;
+#ifdef _WIN64
+        char self[MAX_PATH];
+        const DWORD n = GetModuleFileNameA(nullptr, self, MAX_PATH);
+        std::filesystem::path exe = n > 0 ? std::filesystem::path(std::string(self, n)) : std::filesystem::path(argv[0]);
+#else
+        std::filesystem::path exe = std::filesystem::read_symlink("/proc/self/exe", ec);
+        if (ec) {
+            exe = std::filesystem::absolute(argv[0], ec);
+        }
+#endif
+        occult::compiler_dir = exe.parent_path().string();
+    }
+
     std::string input_file;
     std::string source_original;
 
@@ -298,6 +321,7 @@ int main(int argc, char* argv[]) {
     bool show_warnings = false;
     bool check_only = false;
     bool from_stdin = false;
+    std::string deps_file;
     bool emit_index = false;
 
     std::string filenameout;
@@ -371,8 +395,21 @@ int main(int argc, char* argv[]) {
             display_help();
             return 0;
         }
+        else if (arg == "-v" || arg == "--version") {
+            std::cout << "occultc " << occult_version << " (x86-64; Linux and Windows targets)\n";
+            return 0;
+        }
         else if (arg == "--warnings" || arg == "-Wall") {
             show_warnings = true;
+        }
+        else if (arg == "-I" && i + 1 < argc) {
+            occult::include_dirs.emplace_back(argv[++i]);
+        }
+        else if (arg.rfind("-I", 0) == 0 && arg.size() > 2) {
+            occult::include_dirs.emplace_back(arg.substr(2));
+        }
+        else if (arg == "--deps" && i + 1 < argc) {
+            deps_file = argv[++i];
         }
         else {
             input_file = arg;
@@ -388,6 +425,10 @@ int main(int argc, char* argv[]) {
         std::cerr << RED << "[-] No input file specified" << RESET << std::endl;
         display_help();
         return 0;
+    }
+
+    if (!from_stdin) {
+        occult::first_time_parsed(input_file); // a file that includes the program doesn't bring it in twice
     }
 
     if (!abi_was_given) {
@@ -431,6 +472,26 @@ int main(int argc, char* argv[]) {
     }
     if (showtime) {
         std::cout << GREEN << "[OCCULTC] Completed parsing \033[0m" << duration.count() << "ms\n";
+    }
+    if (!deps_file.empty()) {
+        std::vector<std::string> files;
+        if (!from_stdin) {
+            files.push_back(input_file);
+        }
+        files.insert(files.end(), occult::source_files.begin(), occult::source_files.end());
+        std::ofstream deps(deps_file);
+        std::set<std::string> seen;
+        for (const auto& f : files) {
+            std::error_code ec;
+            const std::string path = std::filesystem::absolute(f, ec).lexically_normal().string();
+            if (seen.insert(path).second) {
+                deps << path << "\n";
+            }
+        }
+        if (!deps) {
+            std::cerr << RED << "[OCCULTC] cannot write " << deps_file << RESET << "\n";
+            return 1;
+        }
     }
     try {
         occult::lower_error_builtin(cst.get(), occult::target_win64);
@@ -549,8 +610,12 @@ int main(int argc, char* argv[]) {
 
     start = std::chrono::high_resolution_clock::now();
     occult::ir_gen ir_gen(cst.get(), parser.get_custom_type_map(), debug);
+    ir_gen.input_file = input_file;
     auto ir_structs = ir_gen.lower_structs();
     auto ir = ir_gen.lower_functions();
+    if (ir_gen.failed()) {
+        return 1; // reported, with its position, as it was found
+    }
     end = std::chrono::high_resolution_clock::now();
     duration = end - start;
     if (showtime) {
@@ -731,118 +796,124 @@ int main(int argc, char* argv[]) {
         }
     }
 #endif
-    if (!jit && object_out) {
-        if (filenameout.empty()) {
-            filenameout = coff_out ? "a.obj" : "a.o";
-        }
-        std::vector<occult::elf_object::reloc> relocs;
-        relocs.reserve(codegen_v2.object_relocs.size());
-        for (const auto& r : codegen_v2.object_relocs) {
-            relocs.push_back({r.symbol,
-                              static_cast<occult::elf_object::against>(r.section),
-                              r.at,
-                              static_cast<occult::elf_object::kind>(r.kind),
-                              r.addend});
-        }
-        if (coff_out) {
-            occult::coff_object::write(filenameout, codegen_v2.get_code(), codegen_v2.function_locs,
-                                       codegen_v2.undefined_symbols, relocs, codegen_v2.string_literals,
-                                       codegen_v2.string_relocs, codegen_v2.global_relocs,
-                                       codegen_v2.globals(), codegen_v2.globals_size(), "__global_init",
-                                       writable_text, debug, defaultlibs, codegen_v2.used_libraries);
-        }
-        else {
-            occult::elf_object::write(filenameout, codegen_v2.get_code(), codegen_v2.function_locs,
-                                      codegen_v2.undefined_symbols, relocs, codegen_v2.string_literals,
-                                      codegen_v2.string_relocs, codegen_v2.global_relocs,
-                                      codegen_v2.globals(), codegen_v2.globals_size(), "__global_init",
-                                      writable_text, debug);
-        }
-        if ((!coff_out || !defaultlibs) && !codegen_v2.used_libraries.empty()) {
-            std::string flags;
-            for (const auto& lib : codegen_v2.used_libraries) {
-                flags += " " + cc_library_flag(lib);
+    try {
+        if (!jit && object_out) {
+            if (filenameout.empty()) {
+                filenameout = coff_out ? "a.obj" : "a.o";
             }
-            std::cerr << YELLOW << "[OCCULTC] Link " << filenameout << " with" << flags
-                      << ", the libraries its modules name" << RESET << std::endl;
-        }
-    }
-    else if (!jit) {
-        std::vector<std::string> unscoped_libs = load_libs;
-        if (coff_out) {
-            std::vector<occult::pe_import_use> imports;
-            for (const auto& use : codegen_v2.import_thunks) {
-                std::string dll;
-                std::string why;
-                if (!resolve_import(use.library, use.name, unscoped_libs, library_handles, host_is_target, true, dll, why)) {
-                    std::cerr << RED << "[OCCULTC] " << why << RESET << std::endl;
-                    return 1;
-                }
-                imports.push_back({dll, use.name, use.field});
+            std::vector<occult::elf_object::reloc> relocs;
+            relocs.reserve(codegen_v2.object_relocs.size());
+            for (const auto& r : codegen_v2.object_relocs) {
+                relocs.push_back({r.symbol,
+                                  static_cast<occult::elf_object::against>(r.section),
+                                  r.at,
+                                  static_cast<occult::elf_object::kind>(r.kind),
+                                  r.addend});
             }
-            if (is_shared_library) {
-                if (codegen_v2.function_locs.contains("main")) {
-                    std::cerr << RED << "[OCCULTC] a program can be either an executable "
-                                        "(with main) or a shared library (with export fn), not both"
-                              << RESET << std::endl;
-                    return 1;
-                }
-                occult::linker::link_blob_dll(filenameout, codegen_v2.get_code(), codegen_v2.function_locs,
-                                              codegen_v2.string_relocs, codegen_v2.string_literals,
-                                              codegen_v2.global_relocs, codegen_v2.globals_size(),
-                                              occult_exports, imports, debug, showtime);
+            if (coff_out) {
+                occult::coff_object::write(filenameout, codegen_v2.get_code(), codegen_v2.function_locs,
+                                           codegen_v2.undefined_symbols, relocs, codegen_v2.string_literals,
+                                           codegen_v2.string_relocs, codegen_v2.global_relocs,
+                                           codegen_v2.globals(), codegen_v2.globals_size(), "__global_init",
+                                           writable_text, debug, defaultlibs, codegen_v2.used_libraries);
             }
             else {
-                occult::linker::link_blob_pe(filenameout, codegen_v2.get_code(), codegen_v2.function_locs, codegen_v2.string_relocs, codegen_v2.string_literals, codegen_v2.global_relocs, codegen_v2.globals_size(),
-                                             codegen_v2.function_arity("main") > 0, imports, debug, showtime);
+                occult::elf_object::write(filenameout, codegen_v2.get_code(), codegen_v2.function_locs,
+                                          codegen_v2.undefined_symbols, relocs, codegen_v2.string_literals,
+                                          codegen_v2.string_relocs, codegen_v2.global_relocs,
+                                          codegen_v2.globals(), codegen_v2.globals_size(), "__global_init",
+                                          writable_text, debug);
+            }
+            if ((!coff_out || !defaultlibs) && !codegen_v2.used_libraries.empty()) {
+                std::string flags;
+                for (const auto& lib : codegen_v2.used_libraries) {
+                    flags += " " + cc_library_flag(lib);
+                }
+                std::cerr << YELLOW << "[OCCULTC] Link " << filenameout << " with" << flags
+                          << ", the libraries its modules name" << RESET << std::endl;
             }
         }
-        else {
-            std::vector<occult::elf_import_use> imports;
-            std::vector<std::string> needed;
-            auto need = [&](const std::string& soname) {
-                if (std::find(needed.begin(), needed.end(), soname) == needed.end()) {
-                    needed.push_back(soname);
+        else if (!jit) {
+            std::vector<std::string> unscoped_libs = load_libs;
+            if (coff_out) {
+                std::vector<occult::pe_import_use> imports;
+                for (const auto& use : codegen_v2.import_thunks) {
+                    std::string dll;
+                    std::string why;
+                    if (!resolve_import(use.library, use.name, unscoped_libs, library_handles, host_is_target, true, dll, why)) {
+                        std::cerr << RED << "[OCCULTC] " << why << RESET << std::endl;
+                        return 1;
+                    }
+                    imports.push_back({dll, use.name, use.field});
                 }
-            };
-            for (const auto& use : codegen_v2.import_thunks) {
-                std::string soname;
-                std::string why;
-                if (!resolve_import(use.library, use.name, unscoped_libs, library_handles, host_is_target, false, soname, why)) {
-                    std::cerr << RED << "[OCCULTC] " << why << RESET << std::endl;
-                    return 1;
+                if (is_shared_library) {
+                    if (codegen_v2.function_locs.contains("main")) {
+                        std::cerr << RED << "[OCCULTC] a program can be either an executable "
+                                            "(with main) or a shared library (with export fn), not both"
+                                  << RESET << std::endl;
+                        return 1;
+                    }
+                    occult::linker::link_blob_dll(filenameout, codegen_v2.get_code(), codegen_v2.function_locs,
+                                                  codegen_v2.string_relocs, codegen_v2.string_literals,
+                                                  codegen_v2.global_relocs, codegen_v2.globals_size(),
+                                                  occult_exports, imports, debug, showtime);
                 }
-                need(soname);
-                imports.push_back({use.name, use.field});
+                else {
+                    occult::linker::link_blob_pe(filenameout, codegen_v2.get_code(), codegen_v2.function_locs, codegen_v2.string_relocs, codegen_v2.string_literals, codegen_v2.global_relocs, codegen_v2.globals_size(),
+                                                 codegen_v2.function_arity("main") > 0, imports, debug, showtime);
+                }
             }
-            if (!imports.empty()) {
-                for (const auto& lib : load_libs) {
-                    need(library_file_name(lib, library_handles, host_is_target, false));
+            else {
+                std::vector<occult::elf_import_use> imports;
+                std::vector<std::string> needed;
+                auto need = [&](const std::string& soname) {
+                    if (std::find(needed.begin(), needed.end(), soname) == needed.end()) {
+                        needed.push_back(soname);
+                    }
+                };
+                for (const auto& use : codegen_v2.import_thunks) {
+                    std::string soname;
+                    std::string why;
+                    if (!resolve_import(use.library, use.name, unscoped_libs, library_handles, host_is_target, false, soname, why)) {
+                        std::cerr << RED << "[OCCULTC] " << why << RESET << std::endl;
+                        return 1;
+                    }
+                    need(soname);
+                    imports.push_back({use.name, use.field});
                 }
-                need("libc.so.6");
-            }
+                if (!imports.empty()) {
+                    for (const auto& lib : load_libs) {
+                        need(library_file_name(lib, library_handles, host_is_target, false));
+                    }
+                    need("libc.so.6");
+                }
 
-            if (is_shared_library) {
-                if (codegen_v2.function_locs.contains("main")) {
-                    std::cerr << RED << "[OCCULTC] a program can be either an executable "
-                                        "(with main) or a shared library (with export fn), not both"
-                              << RESET << std::endl;
-                    return 1;
+                if (is_shared_library) {
+                    if (codegen_v2.function_locs.contains("main")) {
+                        std::cerr << RED << "[OCCULTC] a program can be either an executable "
+                                            "(with main) or a shared library (with export fn), not both"
+                                  << RESET << std::endl;
+                        return 1;
+                    }
+                    occult::linker::link_blob_so(filenameout, codegen_v2.get_code(), codegen_v2.function_locs,
+                                                 codegen_v2.string_relocs, codegen_v2.string_literals,
+                                                 codegen_v2.global_relocs, codegen_v2.globals_size(),
+                                                 occult_exports, imports, needed, debug, showtime);
                 }
-                occult::linker::link_blob_so(filenameout, codegen_v2.get_code(), codegen_v2.function_locs,
-                                             codegen_v2.string_relocs, codegen_v2.string_literals,
-                                             codegen_v2.global_relocs, codegen_v2.globals_size(),
-                                             occult_exports, imports, needed, debug, showtime);
-            }
-            else {
-                occult::linker::link_blob(filenameout, codegen_v2.get_code(), codegen_v2.function_locs, codegen_v2.string_relocs, codegen_v2.string_literals, codegen_v2.global_relocs, codegen_v2.globals_size(), debug, showtime,
-                                          imports, needed);
+                else {
+                    occult::linker::link_blob(filenameout, codegen_v2.get_code(), codegen_v2.function_locs, codegen_v2.string_relocs, codegen_v2.string_literals, codegen_v2.global_relocs, codegen_v2.globals_size(), debug, showtime,
+                                              imports, needed);
 
 #ifdef __linux
-                chmod(filenameout.c_str(), S_IRWXU);
+                    chmod(filenameout.c_str(), S_IRWXU);
 #endif
+                }
             }
         }
+    }
+    catch (const std::exception& e) {
+        std::cerr << RED << "[OCCULTC] " << e.what() << RESET << "\n";
+        return 1;
     }
 
     return exit_code;

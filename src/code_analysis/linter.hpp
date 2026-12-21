@@ -72,6 +72,9 @@ namespace occult {
         void note_method(cst* call);
         const cst* find_field(const std::string& type, const std::string& name, std::string& field_type);
         std::pair<cst*, std::string> method_of(cst* call);
+        std::string method_key(cst* call);
+        void check_arg(cst* arg, const std::string& param, std::size_t number, const std::string& callee);
+        void check_method_args(cst* call, const std::string& key, const std::string& name);
         std::string type_of(cst* n);
 
         // Returns true if name is visible in any active scope frame

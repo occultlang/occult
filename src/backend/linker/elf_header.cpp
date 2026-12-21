@@ -1,4 +1,5 @@
 #include "elf_header.hpp"
+#include "output_file.hpp"
 #include <algorithm>
 #include <string_view>
 #include <cstdint>
@@ -119,11 +120,7 @@ namespace occult {
 
         elf_program_header ph = generate_program_header(filesz, vaddr, paddr, memsz);
 
-        std::ofstream file(binary_name, std::ios::binary);
-        if (!file) {
-            std::cerr << RED << "[OCCULTC] Failed to create binary\n" << RESET;
-            return;
-        }
+        std::ofstream file = open_output(binary_name);
 
         file.write(reinterpret_cast<const char*>(&elf_h), sizeof(elf_h));
         file.write(reinterpret_cast<const char*>(&ph), sizeof(ph));
@@ -344,11 +341,7 @@ namespace occult {
             append(file, h);
         }
 
-        std::ofstream out(binary_name, std::ios::binary);
-        if (!out) {
-            std::cerr << RED << "[OCCULTC] Failed to create binary\n" << RESET;
-            return;
-        }
+        std::ofstream out = open_output(binary_name);
         out.write(reinterpret_cast<const char*>(file.data()), static_cast<std::streamsize>(file.size()));
         out.close();
 
@@ -586,11 +579,7 @@ namespace occult {
             append(file, h);
         }
 
-        std::ofstream out(binary_name, std::ios::binary);
-        if (!out) {
-            std::cerr << RED << "[OCCULTC] Failed to create shared object\n" << RESET;
-            return;
-        }
+        std::ofstream out = open_output(binary_name);
         out.write(reinterpret_cast<const char*>(file.data()), static_cast<std::streamsize>(file.size()));
         out.close();
 

@@ -40,6 +40,14 @@ namespace occult {
             if (auto result = std::from_chars(number.data(), number.data() + number.size(), value); result.ec != std::errc()) {
                 throw std::runtime_error("failed parsing number");
             }
+            // the shortest text that reads back as the same value, still spelled as a float
+            char buf[64];
+            const auto end = std::to_chars(buf, buf + sizeof(buf), value).ptr;
+            std::string out(buf, end);
+            if (out.find_first_of(".eEn") == std::string::npos) {
+                out += ".0";
+            }
+            return out;
         }
         else if constexpr (std::is_integral_v<ValueType>) {
             if (!base.has_value()) {

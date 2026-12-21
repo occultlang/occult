@@ -48,10 +48,10 @@ namespace occult {
         greater_than_or_equal_operator_tt, // >=
         less_than_or_equal_operator_tt,    // <=
 
-        // assignment with pseudocode
+        // assignment
         assignment_tt, // var name = value;
 
-        // assignment arith
+        // compound assignment
         add_assign_tt, // +=
         sub_assign_tt, // -=
         mul_assign_tt, // *=

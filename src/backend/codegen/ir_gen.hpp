@@ -96,8 +96,10 @@ namespace occult {
         void generate_arith_and_bitwise_operators(ir_function& function, cst* c, std::optional<std::string> type = std::nullopt);
 
         void emit_comparison(ir_function& function, std::optional<std::string> type);
-        // declared type of the last member in a.b.c
-        std::optional<std::string> member_access_type(ir_function& function, cst* node);
+        std::size_t lvalue_field_pointers = 0; // set by generate_lvalue_addr on a field
+        // the type of the last member in a.b.c when it's a float; with
+        // any_type, an integer field's too
+        std::optional<std::string> member_access_type(ir_function& function, cst* node, bool any_type = false);
 
         void generate_boolean_value(ir_function& function, cst* node, type_of_push type_push = type_of_push::normal);
 
@@ -112,6 +114,8 @@ namespace occult {
         void generate_common(ir_function& function, cst* c, std::string type, type_of_push type_push = type_of_push::normal);
 
         void generate_function_call(ir_function& function, cst* c, bool result_used = true);
+        std::string method_for(std::string self_type, const std::string& method);
+        std::string expression_type(ir_function& function, cst* root);
         std::size_t generate_fnptr_args(ir_function& function, cst* node, std::size_t first, const std::vector<std::string>& params);
         void generate_call_itself(ir_function& function, cst* c, bool result_used);
         void generate_try(ir_function& function, cst* try_node, std::string current_break_label, std::string current_loop_start);
@@ -175,7 +179,17 @@ namespace occult {
 
         void place_label(ir_function& function, std::string label_name);
 
+        // where an error found while lowering is reported: the statement being
+        // generated and its function
+        const cst* error_at = nullptr;
+        std::string error_function;
+        bool lowering_failed = false;
+        void report_failure(const std::exception& e);
+
     public:
+        std::string input_file; // for positions whose node has no file
+        bool failed() const { return lowering_failed; }
+
         ir_gen(cst_root* root, std::unordered_map<std::string, cst*> custom_type_map, const bool debug = false) : root(root), label_count(0), debug(debug), custom_type_map(std::move(custom_type_map)) {}
 
         static void visualize_stack_ir(const std::vector<ir_function>& funcs);

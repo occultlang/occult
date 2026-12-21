@@ -1,4 +1,5 @@
 #include "pe_header.hpp"
+#include "output_file.hpp"
 
 #include <algorithm>
 #include <cstring>
@@ -194,11 +195,7 @@ namespace occult {
 
         head.resize(size_of_headers, 0);
 
-        std::ofstream file(binary_name, std::ios::binary);
-        if (!file) {
-            std::cerr << RED << "[OCCULTC] Failed to create binary\n" << RESET;
-            return;
-        }
+        std::ofstream file = open_output(binary_name);
 
         file.write(reinterpret_cast<const char*>(head.data()), static_cast<std::streamsize>(head.size()));
         file.write(reinterpret_cast<const char*>(image.data()), static_cast<std::streamsize>(image.size()));
@@ -426,11 +423,7 @@ namespace occult {
 
         head.resize(size_of_headers, 0);
 
-        std::ofstream file(binary_name, std::ios::binary);
-        if (!file) {
-            std::cerr << RED << "[OCCULTC] Failed to create DLL\n" << RESET;
-            return;
-        }
+        std::ofstream file = open_output(binary_name);
         file.write(reinterpret_cast<const char*>(head.data()), static_cast<std::streamsize>(head.size()));
         file.write(reinterpret_cast<const char*>(image.data()), static_cast<std::streamsize>(image.size()));
         if (text_raw > image.size()) {

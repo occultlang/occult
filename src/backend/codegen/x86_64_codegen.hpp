@@ -21,7 +21,6 @@
 #include <psapi.h>
 #endif
 
-// a renewed stack codegen, more organized and stable
 
 namespace occult::x86_64 {
 
@@ -1191,13 +1190,22 @@ namespace occult::x86_64 {
                 }
                 case ir_opcode::op_negatef32:
                 case ir_opcode::op_negatef64: {
+                    // flip the sign bit: 0 - x would make -0.0 into +0.0
                     auto val = reg_alloc.pop<simd128>();
-                    auto zero = reg_alloc.allocate<simd128>();
-                    w->emit_xorps(zero, zero);
-                    if (instr.op == ir_opcode::op_negatef32) w->emit_subss(zero, val);
-                    else                                     w->emit_subsd(zero, val);
-                    reg_alloc.release<simd128>(val);
-                    reg_alloc.push<simd128>(zero);
+                    auto bits = reg_alloc.allocate<grp>();
+                    w->emit_movq(bits, val);
+                    if (instr.op == ir_opcode::op_negatef32) {
+                        w->emit_xor(as_32(bits), std::uint32_t(0x80000000u));
+                    }
+                    else {
+                        auto mask = reg_alloc.allocate<grp>();
+                        w->emit_mov(mask, std::int64_t(INT64_MIN));
+                        w->emit_xor(bits, mask);
+                        reg_alloc.release<grp>(mask);
+                    }
+                    w->emit_movq(val, bits);
+                    reg_alloc.release<grp>(bits);
+                    reg_alloc.push<simd128>(val);
                     break;
                 }
                 default:
@@ -2413,6 +2421,8 @@ namespace occult::x86_64 {
                                   std::string& pending_struct_type,
                                   std::int32_t& totalsizes) {
             auto var_name = std::get<std::string>(instr.operand);
+            const bool slot_only = instr.type == "decl"; // a declaration: no value to store
+            const auto taking_value = [&] { return !slot_only && !reg_alloc.empty(); };
 
             bool is_struct_ptr = false;
             const std::string ptr_suffix = kStructPtrSuffix;
@@ -2421,10 +2431,20 @@ namespace occult::x86_64 {
             }
 
             auto it = local_variable_map.find(var_name);
+            if (it != local_variable_map.end() && !is_struct_ptr && struct_layouts.contains(pending_struct_type)) {
+                // the name was a different variable in an earlier block (an
+                // i64 loop variable, say): this struct needs its own slot
+                if (auto t = local_variable_map_types.find(var_name); t != local_variable_map_types.end() && t->second != pending_struct_type) {
+                    local_variable_map.erase(it);
+                    local_variable_map_types.erase(t);
+                    local_struct_var_types.erase(var_name);
+                    it = local_variable_map.end();
+                }
+            }
             if (it == local_variable_map.end()) {
                 if (is_struct_ptr) {
                     totalsizes += 8;
-                    if (!reg_alloc.empty()) {
+                    if (taking_value()) {
                         auto r = reg_alloc.pop<grp>();
                         w->emit_mov(mem{rbp, -totalsizes}, r);
                         reg_alloc.release<grp>(r);
@@ -2436,7 +2456,7 @@ namespace occult::x86_64 {
                     auto layout_it = struct_layouts.find(pending_struct_type);
                     if (layout_it == struct_layouts.end()) {
                         totalsizes += 8;
-                        if (!reg_alloc.empty()) {
+                        if (taking_value()) {
                             auto r = reg_alloc.pop<grp>();
                             w->emit_mov(mem{rbp, -totalsizes}, r);
                             reg_alloc.release<grp>(r);
@@ -2452,7 +2472,7 @@ namespace occult::x86_64 {
                         struct_size = ((struct_size + 15) / 16) * 16;
                         totalsizes += struct_size;
 
-                        if (!reg_alloc.empty()) {
+                        if (taking_value()) {
                             auto src = reg_alloc.pop<grp>();
                             auto tmp = reg_alloc.allocate<grp>();
                             copy_bytes(rbp, -totalsizes, src, 0, layout_it->second.total_size, tmp);
@@ -2467,7 +2487,7 @@ namespace occult::x86_64 {
                 }
             }
             else {
-                if (!reg_alloc.empty()) {
+                if (taking_value()) {
                     auto layout_it = struct_layouts.find(pending_struct_type);
                     if (layout_it != struct_layouts.end() && !is_struct_ptr) {
                         // Full struct copy from the by-value temporary whose
@@ -2614,6 +2634,18 @@ namespace occult::x86_64 {
 
             if (member_type.empty()) {
                 member_type = found->type;
+            }
+
+            // a struct held by value: the value is its address, so copy the bytes
+            if (auto layout = struct_layouts.find(found->type); layout != struct_layouts.end() && found->element_count == 0) {
+                auto src = reg_alloc.pop<grp>();
+                auto base = reg_alloc.pop<grp>();
+                grp tmp = reg_alloc.allocate<grp>();
+                copy_bytes(base, member_offset, src, 0, layout->second.total_size, tmp);
+                reg_alloc.release<grp>(tmp);
+                reg_alloc.release<grp>(src);
+                reg_alloc.release<grp>(base);
+                return;
             }
 
             if (member_type == "float32" || member_type == "float64") {
@@ -2976,6 +3008,15 @@ namespace occult::x86_64 {
                             reg_alloc.push<simd128>(dst);
                             break;
                         }
+                        if (!t.empty() && struct_layouts.contains(t)) {
+                            // $p on a struct pointer: a struct value is its
+                            // address, so only the steps before the last load
+                            for (std::int64_t count = 0; count + 1 < operand; count++) {
+                                w->emit_mov(addr, mem{addr});
+                            }
+                            reg_alloc.push<grp>(addr);
+                            break;
+                        }
                         const int width = pointee_bytes(t);
                         const bool sign = pointee_signed(t);
                         for (std::int64_t count = 0; count < operand; count++) {
@@ -3024,6 +3065,16 @@ namespace occult::x86_64 {
                         auto addr = reg_alloc.pop<grp>();
                         // load at the pointee's width
                         const std::string t = (pointee_at + 1 == i) ? pointee : std::string();
+                        // a struct: the value is its address, so copy the bytes
+                        if (auto layout = struct_layouts.find(t); layout != struct_layouts.end() && !layout->second.opaque) {
+                            grp tmp = reg_alloc.allocate<grp>();
+                            copy_bytes(addr, 0, val, 0, layout->second.total_size, tmp);
+                            reg_alloc.release<grp>(tmp);
+                            reg_alloc.release<grp>(val);
+                            reg_alloc.release<grp>(addr);
+                            is_dereference_next = false;
+                            break;
+                        }
                         switch (pointee_bytes(t)) {
                         case 1: w->emit_mov(mem{as_8(addr)}, as_8(val)); break;
                         case 2: w->emit_mov(mem{as_16(addr)}, as_16(val)); break;
@@ -3431,7 +3482,13 @@ namespace occult::x86_64 {
             dynamic_externs = use_jit && !for_object;
 
             for (auto& func : stack_ir) {
-                compile_function(func);
+                try {
+                    compile_function(func);
+                }
+                catch (const std::exception& e) {
+                    // say which function; the message itself says what
+                    throw std::runtime_error(std::string(e.what()) + "  (in function '" + func.name + "')");
+                }
             }
 
             if (for_object) {

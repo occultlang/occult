@@ -94,10 +94,7 @@ namespace occult {
                 increment(0, 1, 1);
 
                 if (pos < source.length()) {
-                    // The standard C escapes, plus `\e` for ESC (a gcc/clang extension)
-                    // and the two numeric forms:
-                    //   \ooo    up to three octal digits (\033 is ESC)
-                    //   \xhh    one or more hex digits, as in `printf '\xff'`
+                    // C's escapes, `\e` for ESC, octal `\ooo` and hex `\xhh`
                     switch (source[pos]) {
                     case 'n':  lexeme += '\n';   break;
                     case 'r':  lexeme += '\r';   break;
@@ -256,7 +253,10 @@ namespace occult {
         std::string normal_number;
         bool has_decimal_point = false, has_exponent = false;
 
-        while (numeric_set.contains(source[pos]) || source[pos] == '.' || source[pos] == 'e' || source[pos] == 'E' || source[pos] == '-' || source[pos] == '+') {
+        // a sign is part of the number only right after its exponent's e: `5-3` is three tokens;
+        // `..` ends it, so `0..10` is a range
+        while (numeric_set.contains(source[pos]) || (source[pos] == '.' && source[pos + 1] != '.') || source[pos] == 'e' || source[pos] == 'E' ||
+               ((source[pos] == '-' || source[pos] == '+') && !normal_number.empty() && (normal_number.back() == 'e' || normal_number.back() == 'E'))) {
             normal_number += source[pos];
             increment(0, 1, 1);
         }

@@ -1,4 +1,6 @@
 #pragma once
+#include <filesystem>
+#include <optional>
 #include <source_location>
 #include <stack>
 #include <unordered_map>
@@ -8,6 +10,49 @@
 #include "error.hpp"
 
 namespace occult {
+    // occultc's directory: `import x from std` also looks for std/ there and above
+    inline std::string compiler_dir;
+    // -I: more directories `include` and `import` search
+    inline std::vector<std::string> include_dirs;
+    // every source file read, in order, for --deps
+    inline std::vector<std::string> source_files;
+    // files already parsed: a second include or import of one is skipped
+    inline std::unordered_set<std::string> parsed_files;
+    // true the first time `path` is seen
+    inline bool first_time_parsed(const std::string& path) {
+        std::error_code ec;
+        auto canonical = std::filesystem::weakly_canonical(path, ec);
+        return parsed_files.insert(ec ? path : canonical.string()).second;
+    }
+
+    // tagged unions, by qualified name, for `match`
+    struct tagged_variant {
+        std::string name;
+        bool has_payload = false;
+        std::int64_t value = 0;   // the tag value
+    };
+    struct tagged_enum {
+        std::string qualified;
+        std::vector<tagged_variant> variants;
+        bool generic = false;    // declared generic<...>: bindings need inferred types
+    };
+    inline std::unordered_map<std::string, tagged_enum> tagged_enums;
+
+    // plain enums, by qualified name, for union(Kind): members in order, and
+    // the width given with `enum Kind : u8` ("" for the default i64)
+    struct plain_enum {
+        std::string width;
+        std::vector<std::pair<std::string, std::int64_t>> members;
+    };
+    inline std::unordered_map<std::string, plain_enum> plain_enums;
+
+    // a field as a struct literal sees it
+    struct literal_field {
+        std::string name;
+        int group = -1; // which union { } it sits in, if any
+        bool is_array = false;
+    };
+
     struct generic_template {
         std::vector<std::string> type_params;
         std::vector<token_t> tokens;
@@ -108,6 +153,7 @@ namespace occult {
         std::unique_ptr<cst_assignment> parse_assignment();
 
         std::unique_ptr<cst> parse_datatype();
+        void merge_qualified_type();
         void parse_type_tail(cst* node);
         std::string generic_struct_name(const std::string& template_name);
         std::unique_ptr<cst> struct_type(const token_t& at, const std::string& name);
@@ -166,6 +212,28 @@ namespace occult {
         std::unique_ptr<cst> parse_type_alias();
 
         std::unique_ptr<cst_enum> parse_enum();
+        // tagged unions and `match`: rewritten in place into structs, unions,
+        // constructor functions and if-chains before parsing goes on
+        void reject_enum_payloads();
+        void rewrite_tagged_union(std::size_t generic_start = SIZE_MAX);
+        std::unique_ptr<cst> parse_inferred_decl();
+        const plain_enum* resolve_plain_enum(const std::string& written) const;
+        bool at_match_statement();
+        void rewrite_match();
+        const tagged_enum* resolve_tagged_enum(const std::string& written) const;
+        std::vector<token_t> add_unit_variant_calls(std::vector<token_t> expr) const;
+        std::vector<token_t> lex_snippet(const std::string& src, const token_t& at) const;
+        std::size_t match_counter = 0;
+        // struct literals, `P { x = 1, y = 2 }`, and named variants,
+        // `Shape::Rect { w = 3.0, h = 4.0 }`
+        std::optional<std::vector<literal_field>> literal_fields(const std::string& written) const;
+        bool rewrite_struct_literals();
+        bool rewrite_for_in();
+        std::size_t for_in_counter = 0;
+        std::vector<token_t> lower_struct_literals(const std::vector<token_t>& in, std::vector<token_t>& hoisted, bool in_header = false);
+        std::size_t literal_counter = 0;
+        std::unordered_set<std::string> forward_struct_names;
+        std::vector<std::unique_ptr<cst>> forward_struct_nodes;
 
         std::unique_ptr<cst_switchstmt> parse_switch();
 
@@ -229,5 +297,13 @@ namespace occult {
 
         state get_state() const { return parser_state; }
         std::size_t get_error_count() const { return error_count; }
+
+        // an included file's errors fail the file that included it
+        void note_included_errors(const parser& included) {
+            if (included.error_count > 0) {
+                error_count += included.error_count;
+                parser_state = state::failed;
+            }
+        }
     };
 } // namespace occult

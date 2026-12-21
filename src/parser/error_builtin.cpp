@@ -16,7 +16,7 @@ namespace occult {
         // Error runtime, parsed in alongside programs that raise or catch.
         constexpr const char* runtime_linux = R"(
 module __occult_rt {
-    fn write_err(i64 buf, i64 n) asm(x86_64) {
+    fn write_err(string buf, i64 n) asm(x86_64) {
         mov rdx, rsi
         mov rsi, rdi
         mov edi, 2
@@ -48,7 +48,7 @@ module __occult_rt link "kernel32" {
     extern fn WriteFile(i64 file, i64 buf, i64 n, i64 written, i64 overlapped) i64;
     extern fn ExitProcess(i64 code) i64;
 
-    fn write_err(i64 buf, i64 n) {
+    fn write_err(string buf, i64 n) {
         i64 written = 0;
         WriteFile(GetStdHandle(0 - 12), buf, n, @written, 0);
     }
@@ -70,7 +70,7 @@ module __occult_rt link "kernel32" {
         return n;
     }
 
-    fn raise(i64 type_id, i64 message, i64 where) {
+    fn raise(i64 type_id, string message, string where) {
         __occult_err_active = 1;
         __occult_err_type_id = type_id;
         __occult_err_message = message;
@@ -384,6 +384,22 @@ i64 __occult_err_payload_7 = 0;
             return found;
         }
 
+        // A call to `callee` can raise: a function in `fallible`, or a method
+        // call `.m` when any fallible function is named `...::m`. The
+        // receiver's type isn't known yet, so every method of that name counts.
+        bool call_can_raise(const std::string& callee, const std::unordered_set<std::string>& fallible, const std::unordered_set<std::string>& externs) {
+            if (callee.size() > 1 && callee.front() == '.') {
+                const std::string suffix = "::" + callee.substr(1);
+                for (const auto& f : fallible) {
+                    if (f.ends_with(suffix) && !externs.contains(f)) {
+                        return true;
+                    }
+                }
+                return false;
+            }
+            return fallible.contains(callee) && !externs.contains(callee);
+        }
+
         // Fixpoint over the call graph: which functions can reach a raise.
         std::unordered_set<std::string> fallible_functions(cst* root) {
             std::unordered_map<std::string, cst*> defs;
@@ -425,8 +441,7 @@ i64 __occult_err_payload_7 = 0;
                         if (reaches) return;
                         if (n->get_type() == cst_type::functioncall && n->content == "start_call" &&
                             !n->get_children().empty() && n->get_children().front()->get_type() == cst_type::identifier) {
-                            const std::string& callee = n->get_children().front()->content;
-                            if (fallible.contains(callee) && !externs.contains(callee)) {
+                            if (call_can_raise(n->get_children().front()->content, fallible, externs)) {
                                 reaches = true;
                                 return;
                             }
@@ -485,9 +500,7 @@ i64 __occult_err_payload_7 = 0;
                 }
                 if (n->get_type() == cst_type::functioncall && n->content == "start_call" &&
                     !n->get_children().empty() && n->get_children().front()->get_type() == cst_type::identifier) {
-                    const std::string& callee = n->get_children().front()->content;
-                    const bool indirect = false;
-                    if ((fallible.contains(callee) && !externs_out.contains(callee)) || indirect) {
+                    if (call_can_raise(n->get_children().front()->content, fallible, externs_out)) {
                         n->handler = stack.empty() ? std::string("__oc_prop") : stack.back();
                     }
                 }

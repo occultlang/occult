@@ -1,6 +1,7 @@
 #include "linter.hpp"
 #include <algorithm>
 #include <cctype>
+#include <filesystem>
 #include <functional>
 #include <iostream>
 #include <optional>
@@ -138,7 +139,10 @@ namespace occult {
         cst* first = kids.front().get();
         if (first->get_type() == cst_type::identifier && first->content.starts_with('.') && kids.size() > 1 && kids[1]->get_type() == cst_type::functionargument) {
             const auto& self = kids[1]->get_children();
-            const std::string recv = self.size() == 1 ? type_of(self.front().get()) : struct_name(infer_type_rpn(to_raw(self)));
+            std::string recv = self.size() == 1 ? type_of(self.front().get()) : "";
+            if (recv.empty()) {
+                recv = struct_name(infer_type_rpn(to_raw(self))); // "abc".m(), (a + b).m()
+            }
             return {first, recv + "::" + first->content.substr(1)};
         }
         if (first->get_type() == cst_type::memberaccess) {
@@ -157,6 +161,87 @@ namespace occult {
         return {};
     }
 
+    // the function a method call runs, as the function tables name it
+    // (`Vector_string::push`, `std::string::trim`), or "" when unknown
+    std::string linter::method_key(cst* call) {
+        const std::string q = method_of(call).second;
+        const auto cut = q.rfind("::");
+        if (cut == std::string::npos || cut == 0) {
+            return "";
+        }
+        std::string recv = q.substr(0, cut);
+        if (recv == "str" || recv == "<str>") {
+            recv = "string";
+        }
+        const std::string want = recv + "::" + q.substr(cut + 2);
+        if (function_return_types.contains(want)) {
+            return want;
+        }
+        // declared in a module: `std::string::trim`
+        std::string found;
+        for (const auto& [name, type] : function_return_types) {
+            if (name.size() > want.size() && name.ends_with("::" + want)) {
+                if (!found.empty()) {
+                    return ""; // more than one: leave it to the code generator
+                }
+                found = name;
+            }
+        }
+        return found;
+    }
+
+    // argument `arg` against parameter type `param` (empty: a reference, anything goes)
+    void linter::check_arg(cst* arg, const std::string& param, std::size_t number, const std::string& callee) {
+        // `@x` for a `T@` parameter passes x itself; for a `T*` one, its address
+        const bool by_ref = std::any_of(arg->get_children().begin(), arg->get_children().end(), [](const auto& n) { return n->get_type() == cst_type::reference; });
+        if (by_ref && !param.ends_with('*')) {
+            return;
+        }
+        const auto t = infer_type_rpn(to_raw(arg->get_children()));
+        // a struct goes to a by-value parameter by its address, so a pointer to one does too
+        if (struct_decls.contains(param) && t == param + "*") {
+            return;
+        }
+        if (!assignable(param, t)) {
+            report("Type mismatch: cannot pass '" + t + "' as argument " + std::to_string(number) + " of '" + callee + "' (expects '" + param + "')");
+        }
+    }
+
+    // a method call's arguments after the receiver, once `key` names the method
+    void linter::check_method_args(cst* call, const std::string& key, const std::string& name) {
+        const auto count = function_param_counts.find(key);
+        const auto types = function_param_types.find(key);
+        if (count == function_param_counts.end() || types == function_param_types.end() || count->second < 1) {
+            return; // unknown, or variadic
+        }
+        std::vector<cst*> args;
+        for (std::size_t i = 1; i < call->get_children().size(); ++i) {
+            if (call->get_children()[i]->get_type() == cst_type::functionargument) {
+                args.push_back(call->get_children()[i].get());
+            }
+        }
+        if (args.size() != static_cast<std::size_t>(count->second)) {
+            report("Method '" + name + "' expects " + std::to_string(count->second - 1) + " arguments, but " + std::to_string(int(args.size()) - 1) + " were provided");
+            return;
+        }
+        // `for T x in v`: the hidden `__it_N.next(@x)` checks the loop variable
+        const auto& self = args.front()->get_children();
+        if (name == "next" && self.size() == 1 && self.front()->content.starts_with("__it_") && args.size() == 2 && types->second.size() == 2) {
+            const std::string want = types->second[1], got = infer_type_rpn(to_raw(args[1]->get_children()));
+            if (want.ends_with('*') && !assignable(want, got)) {
+                auto shown = [](std::string t) {
+                    if (t.ends_with('*')) t.pop_back();
+                    return t == "str" ? std::string("string") : t;
+                };
+                report("for ... in: the loop variable is '" + shown(got) + "', but the elements are '" + shown(want) + "'");
+            }
+            return;
+        }
+        for (std::size_t j = 1; j < args.size() && j < types->second.size(); ++j) {
+            check_arg(args[j], types->second[j], j, name);
+        }
+    }
+
     // the struct an expression evaluates to, or "": enough to follow `a.b().c` for the index
     std::string linter::type_of(cst* n) {
         switch (n->get_type()) {
@@ -164,7 +249,10 @@ namespace occult {
             return struct_name(lookup_type(n->content));
         case cst_type::functioncall:
             {
-                auto q = method_of(n).second;
+                auto q = method_key(n);
+                if (q.empty()) {
+                    q = method_of(n).second;
+                }
                 if (q.empty() && !n->get_children().empty() && n->get_children().front()->get_type() == cst_type::identifier) {
                     q = n->get_children().front()->content;
                 }
@@ -343,11 +431,19 @@ namespace occult {
         static const std::unordered_set<std::string> int_types = {"int8", "int16", "int32", "int64", "uint8", "uint16", "uint32", "uint64"};
         auto is_ptr = [](const std::string& s) { return !s.empty() && s.back() == '*'; };
 
-        // a lone literal 0 is the null pointer, otherwise it is a plain number
+        // a lone literal 0 is the null pointer (a string is a pointer too), otherwise
+        // it is a plain number
         if (a == "<null>")
-            return is_ptr(b) || types_compatible("<number>", b);
+            return is_ptr(b) || b == "str" || types_compatible("<number>", b);
         if (b == "<null>")
-            return is_ptr(a) || types_compatible(a, "<number>");
+            return is_ptr(a) || a == "str" || types_compatible(a, "<number>");
+
+        // a string is bytes: it goes where C takes a char*
+        static const std::unordered_set<std::string> byte_ptrs = {"uint8*", "int8*", "char*"};
+        if ((a == "str" || a == "<str>") && byte_ptrs.count(b))
+            return true;
+        if ((b == "str" || b == "<str>") && byte_ptrs.count(a))
+            return true;
 
         // Pointers, int64 and uint64 share one 8-byte slot, so they assign to each other
         if (is_ptr(a) || is_ptr(b))
@@ -368,9 +464,10 @@ namespace occult {
         if (b == "<float>" && float_types.count(a))
             return true;
 
-        if (a == "<str>" && (b == "str" || int_types.count(b)))
+        // a string literal is a string: it doesn't stand in for a number
+        if (a == "<str>" && b == "str")
             return true;
-        if (b == "<str>" && (a == "str" || int_types.count(a)))
+        if (b == "<str>" && a == "str")
             return true;
 
         if (a == "str" && int_types.count(b))
@@ -470,6 +567,9 @@ namespace occult {
                         std::string t = stk.back();
                         stk.pop_back();
                         is_zero.pop_back();
+                        if (t == "str" || t == "<str>") {
+                            t = "char"; // $(s + i): a byte of the string
+                        }
                         for (int j = 0; j < count && !t.empty() && t.back() == '*'; ++j) {
                             t.pop_back();
                         }
@@ -503,7 +603,13 @@ namespace occult {
                     std::string ret_type;
                     if (!node->get_children().empty()) {
                         const auto& first = node->get_children().front();
-                        if (first->get_type() == cst_type::identifier) {
+                        if (first->get_type() == cst_type::identifier && first->content.starts_with('.')) {
+                            // a method: its return type, once the receiver's type is known
+                            if (const auto key = method_key(node); !key.empty()) {
+                                ret_type = function_return_types[key];
+                            }
+                        }
+                        else if (first->get_type() == cst_type::identifier) {
                             auto it = function_return_types.find(first->content);
                             if (it != function_return_types.end()) {
                                 ret_type = it->second;
@@ -596,9 +702,9 @@ namespace occult {
                         stk.pop_back();
                         const bool lhs_null = is_zero.back();
                         is_zero.pop_back();
-                        if (rhs_null && lhs.ends_with('*'))
+                        if (rhs_null && (lhs.ends_with('*') || lhs == "str"))
                             rhs = "<null>";
-                        if (lhs_null && rhs.ends_with('*'))
+                        if (lhs_null && (rhs.ends_with('*') || rhs == "str"))
                             lhs = "<null>";
                         if (!types_compatible(lhs, rhs)) {
                             report("Type mismatch in comparison: cannot compare '" + lhs + "' with '" + rhs + "'");
@@ -701,6 +807,17 @@ namespace occult {
         function_param_counts["printf"] = -1;
         function_min_param_counts["printf"] = 1;
 
+        // the same definition reached twice (a file included along two paths)
+        // is not a second definition
+        std::unordered_map<std::string, const cst*> first_definition;
+        auto same_place = [](const cst* a, const cst* b) {
+            if (!a || !b || a->line == 0 || a->line != b->line || !a->file || !b->file) {
+                return false;
+            }
+            std::error_code ec1, ec2;
+            return *a->file == *b->file || std::filesystem::weakly_canonical(*a->file, ec1) == std::filesystem::weakly_canonical(*b->file, ec2);
+        };
+
         for (const auto& c : root->get_children()) {
             if (c->get_type() == cst_type::enumeration) {
                 known_enum_types.insert(c->content);
@@ -720,7 +837,10 @@ namespace occult {
                     if (func_name.empty()) {
                         if (child->get_type() == cst_type::identifier) {
                             func_name = child->content;
-                            if (!known_functions.insert(func_name).second) {
+                            if (known_functions.insert(func_name).second) {
+                                first_definition[func_name] = c.get();
+                            }
+                            else if (!same_place(first_definition[func_name], c.get())) {
                                 duplicate_definitions.push_back(func_name);
                             }
                         }
@@ -785,7 +905,7 @@ namespace occult {
         }
 
         if (!duplicate_definitions.empty()) {
-            report(std::to_string(duplicate_definitions.size()) + " functions are defined more than once; the first body wins. A file reached by two include paths arrives twice (there are no include guards yet) -- name one of them with -d to see which",
+            report(std::to_string(duplicate_definitions.size()) + " functions are defined more than once; the first body wins (-d shows which)",
                    lint_error::severity::warning);
         }
     }
@@ -850,7 +970,11 @@ namespace occult {
                                                            : known_function_name(first->content);
 
                         if (is_method_style) {
-                            // resolved at IR time by the receiver's type
+                            // the receiver's type picks the method; when it's known,
+                            // check the arguments after the receiver like any call's
+                            if (const auto key = method_key(node); !key.empty()) {
+                                check_method_args(node, key, first->content.substr(1));
+                            }
                         }
                         else if (auto fp = fnptr_vars.find(first->content); fp != fnptr_vars.end() && is_declared(first->content)) {
                             // a function-pointer variable: arity comes from its signature
@@ -907,11 +1031,7 @@ namespace occult {
                                     const auto& arg = node->get_children().at(j + 1);
                                     if (arg->get_type() != cst_type::functionargument)
                                         continue;
-                                    // `@x` explicitly passes by reference, the parameter type is the pointee
-                                    if (std::any_of(arg->get_children().begin(), arg->get_children().end(), [](const auto& n) { return n->get_type() == cst_type::reference; }))
-                                        continue;
-                                    if (const auto t = infer_type_rpn(to_raw(arg->get_children())); !assignable(pt->second[j], t))
-                                        report("Type mismatch: cannot pass '" + t + "' as argument " + std::to_string(j + 1) + " of '" + first->content + "' (expects '" + pt->second[j] + "')");
+                                    check_arg(arg.get(), pt->second[j], j + 1, first->content);
                                 }
                             }
                         }
@@ -1001,6 +1121,9 @@ namespace occult {
         static const std::unordered_set<std::string> ints = {"int8", "int16", "int32", "int64", "uint8", "uint16", "uint32", "uint64"};
         if (to == "char")
             return from == "char";
+        // @arr, the address of an array of T, is a pointer to its first T
+        if (from.size() > 3 && from.ends_with("[]*") && to == from.substr(0, from.size() - 3) + "*")
+            return true;
         return types_compatible(to, from) || (from == "char" && ints.count(to));
     }
 
@@ -1056,6 +1179,9 @@ namespace occult {
     }
 
     void linter::check_assignment_type(const std::string& var, const std::string& decl_type, const std::string& rhs_type) {
+        if (var.starts_with("__occult_err_payload_")) {
+            return; // an error's field slots hold numbers and strings alike
+        }
         if (!assignable(decl_type, rhs_type)) {
             report("Type mismatch: cannot assign '" + rhs_type + "' to variable '" + var + "' of type '" + decl_type + "'");
         }
@@ -1069,11 +1195,11 @@ namespace occult {
         return -1;
     }
 
-    // A conversion in a format string: the letter, and whether a `*` asked for
-    // the width or the precision to come from an argument of its own.
+    // A conversion in a format string: the letter, and how many `*`s (width,
+    // precision) take a number from an argument of their own.
     struct printf_conversion {
         char spec;
-        bool star;
+        int stars;
     };
 
     static std::string printf_type_word(const std::string& t) {
@@ -1115,7 +1241,9 @@ namespace occult {
         if (auto sep = name.rfind("::"); sep != std::string::npos)
             name = name.substr(sep + 2);
 
-        const int slot = printf_format_slot(name);
+        int slot = printf_format_slot(name);
+        if (slot < 0 && key == "std::format")
+            slot = 0;                     // printf's formatting, into a string
         if (slot < 0)
             return;
 
@@ -1157,10 +1285,8 @@ namespace occult {
                 continue;
             }
 
-            bool star = false;
+            int stars = 0;
             std::string flags;
-            bool precision = false;
-            bool length_mod = false;
             while (j < fmt.size() && (fmt[j] == '-' || fmt[j] == '+' || fmt[j] == ' ' ||
                                       fmt[j] == '#' || fmt[j] == '0' || fmt[j] == '\'')) {
                 flags.push_back(fmt[j]);
@@ -1169,18 +1295,16 @@ namespace occult {
             while (j < fmt.size() && std::isdigit(static_cast<unsigned char>(fmt[j]))) {
                 j++;
             }
-            if (j < fmt.size() && fmt[j] == '*') { star = true; j++; }
+            if (j < fmt.size() && fmt[j] == '*') { stars++; j++; }
             if (j < fmt.size() && fmt[j] == '.') {
-                precision = true;
                 j++;
                 while (j < fmt.size() && std::isdigit(static_cast<unsigned char>(fmt[j])))
                     j++;
-                if (j < fmt.size() && fmt[j] == '*') { star = true; j++; }
+                if (j < fmt.size() && fmt[j] == '*') { stars++; j++; }
             }
             while (j < fmt.size() && (fmt[j] == 'h' || fmt[j] == 'l' || fmt[j] == 'L' ||
                                       fmt[j] == 'q' || fmt[j] == 'z' || fmt[j] == 'j' ||
                                       fmt[j] == 't')) {
-                length_mod = true;
                 j++;
             }
 
@@ -1198,15 +1322,14 @@ namespace occult {
                 continue;                 // keep scanning; do not count it
             }
             if (!libc_dialect) {
-                static const std::string occ_specs = "diuoxpscf";
+                static const std::string occ_specs = "diuoxXcspfFeEgG";
                 const bool spec_known = occ_specs.find(spec) != std::string::npos;
-                const bool prec_allowed = !precision || spec == 'f';
-                const bool flags_allowed = flags.find_first_not_of("-0") == std::string::npos;
-                if (!spec_known || !prec_allowed || !flags_allowed || star || length_mod) {
+                const bool flags_allowed = flags.find('\'') == std::string::npos;
+                if (!spec_known || !flags_allowed) {
                     report(name + ": \"" + printf_format_echo(fmt.substr(i, j - i + 1)) +
                            "\" is not implemented by the Occult printf, which prints those characters "
-                           "as text and takes no argument for them (it knows %d %i %u %o %x %p %s %c %f, "
-                           "with the `-` and `0` flags and a numeric width)");
+                           "as text and takes no argument for them (it knows %d %i %u %o %x %X %c %s %p "
+                           "%f %F %e %E %g %G, with C's flags other than `'`, width, precision and length modifiers)");
                     unreadable = true;
                     i = j;
                     continue;             // it consumes nothing, so it is not counted
@@ -1214,7 +1337,7 @@ namespace occult {
             }
 
             if (spec != 'm')              // %m prints strerror(errno): no argument
-                convs.push_back({ spec, star });
+                convs.push_back({ spec, stars });
             i = j;
         }
 
@@ -1226,7 +1349,7 @@ namespace occult {
 
         std::size_t wanted = 0;
         for (const auto& c : convs)
-            wanted += c.star ? 2 : 1;     // a `*` asks for the number itself, plus an argument
+            wanted += 1 + c.stars;        // each `*` takes a number of its own, before the value
 
         const std::size_t given = args.size() - static_cast<std::size_t>(slot) - 1;
         if (wanted != given) {
@@ -1260,10 +1383,10 @@ namespace occult {
 
         std::size_t k = 0;
         for (const auto& c : convs) {
-            if (c.star) {
+            for (int s = 0; s < c.stars; ++s) {
                 // The width/precision that `*` asks for is an int, always.
                 if (const auto t = arg_type(k); !t.empty() && !is_number(t))
-                    report(name + ": '*' in \"" + esc + "\" wants a whole number for its width, not " + printf_type_word(t));
+                    report(name + ": '*' in \"" + esc + "\" wants a whole number for its width or precision, not " + printf_type_word(t));
                 k++;
             }
 
@@ -1293,14 +1416,8 @@ namespace occult {
                 bad = is_float(t) || is_text(t) || is_pointer(t);
                 break;
             case 's':
-                if (libc_dialect) {
-                    want = "a text or a byte address (a plain number is read as an address, and crashes)";
-                    bad = is_float(t) || t == "char" || t == "<number>" || narrow_ints.count(t);
-                }
-                else {
-                    want = "a `string` (the Occult printf prints length-prefixed text; a bare address comes out empty)";
-                    bad = !is_text(t);
-                }
+                want = "a text or a byte address (a plain number is read as an address, and crashes)";
+                bad = is_float(t) || t == "char" || t == "<number>" || narrow_ints.count(t);
                 break;
             case 'p':
                 // `%p` on a string prints its address.
@@ -1337,9 +1454,13 @@ namespace occult {
         pop_scope();
     }
 
-    // infer a condition's type and warn when it has no comparison
+    // warn when a condition is a value of a non-bool type with no comparison:
+    // `if n` on an integer, not `if done`, `if !s.empty()` or `while true`
     void linter::lint_condition(const std::vector<cst*>& cond) {
-        infer_type_rpn(cond);
+        const std::string type = infer_type_rpn(cond);
+        if (type.empty() || type == "bool" || type == "<number>") {
+            return;
+        }
         for (auto* n : cond) {
             switch (n->get_type()) {
             case cst_type::equals_operator:
@@ -1354,7 +1475,7 @@ namespace occult {
             }
         }
         if (!cond.empty()) {
-            report("Conditions require an explicit binary comparison (==, !=, <, >, <=, >=)", lint_error::severity::warning);
+            report("Conditions need a bool or a comparison (==, !=, <, >, <=, >=)", lint_error::severity::warning);
         }
     }
 
@@ -1391,7 +1512,12 @@ namespace occult {
             case cst_type::bool_datatype:
             case cst_type::structure:
                 {
-                    const std::string tname = type_name_of(c);
+                    std::string tname = type_name_of(c);
+                    // `__var name = expr;` from a rewrite: the type is the expression's
+                    const bool inferred = c->content == "__auto";
+                    if (inferred && c->get_children().size() >= 2 && !c->get_children().at(1)->get_children().empty()) {
+                        tname = infer_type_rpn(to_raw(c->get_children().at(1)->get_children()));
+                    }
                     if (!c->get_children().empty()) {
                         const auto& id_node = c->get_children().front();
                         if (id_node->get_type() == cst_type::identifier) {
@@ -1409,7 +1535,7 @@ namespace occult {
                         for (std::size_t i = 1; i < c->get_children().size(); ++i) {
                             lint_expr(c->get_children().at(i).get());
                         }
-                        if (c->get_children().size() >= 2) {
+                        if (c->get_children().size() >= 2 && !inferred) {
                             const auto& assign = c->get_children().at(1);
                             if (assign->get_type() == cst_type::assignment && !assign->get_children().empty()) {
                                 check_assignment_type(c->get_children().front()->content, tname, infer_type_rpn(to_raw(assign->get_children())));

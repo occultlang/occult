@@ -8,21 +8,9 @@
 namespace occult {
     constexpr const char* kStructPtrSuffix = "_ptr";
 
-    // Every IR opcode, once: the enum and the names the IR dump prints both
-    // come from this list.
-    //
-    //   op_jz / op_jnz           je / jne
-    //   op_jb, op_jbe, op_ja,    unsigned compares, for floats after COMISS/COMISD
-    //   op_jae
-    //   op_call_indirect         operand = fn-pointer signature, type = argc; the
-    //                            callee is pushed before the args
-    //   op_error_jump            operand = label. After a compare of the error flag
-    //                            with 0: if an error is in flight, drop the
-    //                            expression's temporaries and jump there
-    //   op_propagate             leave the function because an error is in flight
-    //   op_member_addr           address of a member rather than its value: @s.field
-    //   op_declare_local         reserve a zeroed stack slot for `T x;` (so asm
-    //                            blocks can name it)
+    // Every IR opcode; the enum and the IR dump's names both come from this list.
+    // op_call_indirect: operand = fn-pointer signature, callee pushed before the args.
+    // op_error_jump: jump to the operand's label when an error is in flight.
 #define OCCULT_IR_OPCODES(X) \
     X(null_op) X(op_push) X(op_push_for_ret) X(op_push_single) X(op_store) X(op_load) X(op_add) X(op_div) \
     X(op_mod) X(op_sub) X(op_mul) X(op_imul) X(op_idiv) X(op_imod) X(op_logical_and) X(op_logical_or) \

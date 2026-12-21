@@ -2,6 +2,7 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 #include "../lexer/lexer.hpp"
@@ -234,6 +235,9 @@ namespace occult {
             }
         }
     };
+
+    // the integer type an enum declared `enum Kind : u8` is stored as, by its node
+    inline std::unordered_map<const cst*, std::string> enum_storage_type;
 
 #define NODE(tt, nn)                                                                                                                                                                                                                           \
     class nn final : public cst {                                                                                                                                                                                                              \

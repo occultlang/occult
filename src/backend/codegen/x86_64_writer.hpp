@@ -4,6 +4,7 @@
 #include <initializer_list>
 #include <limits>
 #include <stdexcept>
+#include <string>
 #include <type_traits>
 #include <vector>
 #include "writer.hpp"
@@ -297,6 +298,19 @@ namespace occult::x86_64 {
             return imm >= (std::numeric_limits<T>::min)() && imm <= (std::numeric_limits<T>::max)();
         }
 
+        // an immediate has to fit the operand it is encoded for: 8, 16 or 32 bits
+        // (signed or unsigned), or for a 64-bit operand 32 bits sign-extended
+        static void imm_must_fit(const std::integral auto imm, const int bits) {
+            const auto v = static_cast<std::int64_t>(imm);
+            const bool fits = bits == 8    ? v >= -128 && v <= 255
+                              : bits == 16 ? v >= -32768 && v <= 65535
+                              : bits == 32 ? v >= INT32_MIN && v <= static_cast<std::int64_t>(UINT32_MAX)
+                                           : v >= INT32_MIN && v <= INT32_MAX;
+            if (!fits) {
+                throw std::invalid_argument("Immediate value does not fit a " + std::to_string(bits) + "-bit operand");
+            }
+        }
+
         // an immediate this wide does not fit any of these instructions
         static void no_imm64(const std::integral auto& imm) {
             if (sizeof(imm) == 8) {
@@ -305,7 +319,7 @@ namespace occult::x86_64 {
         }
 
     public:
-        bool debug; // this has to be like this :(
+        bool debug;
 
         x86_64_writer(bool debug = false) : writer(), debug(debug) {}
 
@@ -437,8 +451,14 @@ namespace occult::x86_64 {
         // ---- test, xchg, mov, lea
         void emit_test(REG_TO_REG_ARG) { emit_reg_to_reg(0x84, 0x85, dest, base); }
         void emit_test(REG_TO_MEM_ARG) { emit_reg_to_mem(0x84, 0x85, dest, base); }
-        void emit_test(IMM_TO_REG_ARG) { emit_reg_imm(0xF6, 0xF7, dest, imm, 1, imm_mode::no_64); }
-        void emit_test(IMM_TO_MEM_ARG) { emit_mem_imm(0xF6, 0xF7, dest, imm, 1, imm_mode::no_64); }
+        void emit_test(IMM_TO_REG_ARG) {
+            imm_must_fit(imm, reg_bits(dest));
+            emit_reg_imm(0xF6, 0xF7, dest, imm, 1, imm_mode::no_64);
+        }
+        void emit_test(IMM_TO_MEM_ARG) {
+            imm_must_fit(imm, reg_bits(dest.reg));
+            emit_mem_imm(0xF6, 0xF7, dest, imm, 1, imm_mode::no_64);
+        }
 
         void emit_xchg(REG_TO_REG_ARG) { emit_reg_to_reg(0x86, 0x87, dest, base); }
         void emit_xchg(MEM_TO_REG_ARG) { emit_reg_to_mem(0x86, 0x87, base, dest); }
@@ -449,6 +469,7 @@ namespace occult::x86_64 {
         void emit_mov(IMM_TO_REG_ARG) { emit_reg_imm_basic(0xB0, 0xB8, dest, imm); }
         void emit_mov(IMM_TO_MEM_ARG) {
             const int bits = reg_bits(dest.reg);
+            imm_must_fit(imm, bits);
             emit_mem_imm(0xC6, 0xC7, dest, imm, 0, bits == 8 ? imm_mode::do_8 : bits == 16 ? imm_mode::do_16 : imm_mode::no_64);
         }
 

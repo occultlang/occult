@@ -1,4 +1,5 @@
 #include "elf_object.hpp"
+#include "output_file.hpp"
 #include <algorithm>
 #include <cstring>
 #include "elf_defs.hpp"
@@ -58,6 +59,24 @@ namespace occult {
                            const std::string& init_fn,
                            bool writable_text,
                            bool debug) {
+        // RELA carries the addend, so zero the field: leftover heap addresses
+        // would make two runs differ
+        std::vector<std::uint8_t> text = code;
+        auto clear_field = [&](std::size_t at, std::size_t n) {
+            for (std::size_t i = 0; i < n && at + i < text.size(); ++i) {
+                text[at + i] = 0;
+            }
+        };
+        for (const auto& r : relocs) {
+            clear_field(r.at, r.k == kind::abs64 ? 8 : 4);
+        }
+        for (const auto& [at, old_addr] : string_relocs) {
+            clear_field(at, 8);
+        }
+        for (const auto& [at, off] : global_relocs) {
+            clear_field(at, 8);
+        }
+
         // ---------------------------------------------------------- .rodata
         std::vector<std::uint8_t> rodata;
         std::unordered_map<std::uint64_t, std::uint64_t> string_at;
@@ -241,7 +260,7 @@ namespace occult {
 
         const std::uint64_t text_flags =
             elfdef::SHF_ALLOC | elfdef::SHF_EXECINSTR | (writable_text ? elfdef::SHF_WRITE : 0u);
-        place(sec_text, name_text, elfdef::SHT_PROGBITS, text_flags, 16, 0, code.data(), code.size());
+        place(sec_text, name_text, elfdef::SHT_PROGBITS, text_flags, 16, 0, text.data(), text.size());
         place(sec_rodata, name_rodata, elfdef::SHT_PROGBITS, elfdef::SHF_ALLOC, 8, 0, rodata.data(),
               rodata.size());
         // .data is zeroed rather than left to .bss, as the linked blob does
@@ -300,11 +319,7 @@ namespace occult {
         eh.e_shstrndx = static_cast<elfdef::Elf64_Half>(sec_shstrtab);
         std::memcpy(out.data(), &eh, sizeof(eh));
 
-        std::ofstream f(filename, std::ios::binary);
-        if (!f) {
-            std::cerr << RED << "[OBJECT ERROR] cannot write " << filename << "\n" << RESET;
-            return;
-        }
+        std::ofstream f = open_output(filename);
         f.write(reinterpret_cast<const char*>(out.data()),
                 static_cast<std::streamsize>(out.size()));
 

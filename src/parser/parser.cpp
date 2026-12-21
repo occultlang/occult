@@ -81,7 +81,7 @@ namespace occult {
     void parser::parse_function_call_expr(std::vector<std::unique_ptr<cst>>& expr_cst_ref, const std::vector<token_t>& expr_ref, const token_t& curr_tok_ref, std::size_t& i_ref) {
         i_ref++;
 
-        auto start_node = cst_map[function_call_parser_tt]("start_call"); // start call
+        auto start_node = cst_map[function_call_parser_tt]("start_call");
 
         start_node->add_child(cst_map[curr_tok_ref.tt](curr_tok_ref.lexeme)); // function name
         if (curr_tok_ref.lexeme == "error") {
@@ -148,7 +148,7 @@ namespace occult {
             start_node->add_child(std::move(arg_node));
         }
 
-        auto end_node = cst_map[function_call_parser_tt]("end_call"); // start call
+        auto end_node = cst_map[function_call_parser_tt]("end_call");
         start_node->add_child(std::move(end_node));
 
         expr_cst_ref.push_back(std::move(start_node));
@@ -166,7 +166,20 @@ namespace occult {
                 int paren_depth = 1;
                 std::vector<token_t> current_args;
                 auto call = cst_map[function_call_parser_tt]("start_call");
-                call->add_child(std::move(current));
+                if (current->get_type() == cst_type::memberaccess && current->get_children().size() >= 2) {
+                    // `<expr>.m(args)`: a method call on <expr>, the shape `x.m(args)` gets
+                    auto& kids = current->get_children();
+                    auto method = std::move(kids.back());
+                    kids.pop_back();
+                    std::unique_ptr<cst> receiver = kids.size() == 1 ? std::move(kids.front()) : std::move(current);
+                    call->add_child(cst_map[identifier_tt]("." + method->content));
+                    auto self_arg = cst::new_node<cst_functionarg>();
+                    self_arg->add_child(std::move(receiver));
+                    call->add_child(std::move(self_arg));
+                }
+                else {
+                    call->add_child(std::move(current));
+                }
                 while (i_ref < expr_ref.size() && paren_depth > 0) {
                     const auto& tok = expr_ref.at(i_ref);
                     if (tok.tt == left_paren_tt) {
@@ -445,7 +458,7 @@ namespace occult {
     }
 
     std::vector<std::unique_ptr<cst>> parser::parse_expression(const std::vector<token_t>& raw_expr) {
-        auto expr = preprocess_generic_calls(raw_expr);
+        auto expr = preprocess_generic_calls(add_unit_variant_calls(raw_expr));
         std::vector<std::unique_ptr<cst>> expr_cst;
         std::stack<token_t> operator_stack;
 
@@ -467,6 +480,14 @@ namespace occult {
 
             if (t.tt == semicolon_tt || t.tt == left_curly_bracket_tt || t.tt == comma_tt) {
                 break; // end of expr
+            }
+
+            if (t.tt == string_literal_tt && i + 1 < expr.size() && expr.at(i + 1).tt == period_tt) {
+                // `"text".method(...)`: the literal is the receiver
+                std::unique_ptr<cst> literal = cst_map[string_literal_tt](t.lexeme);
+                i++;
+                expr_cst.push_back(extend_access_chain_expr(std::move(literal), expr, i));
+                continue;
             }
 
             if (t.tt == left_paren_tt) {
@@ -503,7 +524,7 @@ namespace occult {
                     count++;
                 }
 
-                i--; // fix align
+                i--; // back on the last one, for the loop's i++
 
                 expr_cst.push_back(cst_map[t.tt](std::to_string(count)));
             }
@@ -515,16 +536,14 @@ namespace occult {
                     count++;
                 }
 
-                i--; // fix align
+                i--; // back on the last one, for the loop's i++
 
-                // check if this is $var.member (dereference + member access)
-                // if so, handle as a single member access node with deref flag
+                // $var.member: one member access node, marked as a dereference
                 if (i + 1 < expr.size() && expr.at(i + 1).tt == identifier_tt && i + 2 < expr.size() && expr.at(i + 2).tt == period_tt) {
                     i++; // advance to identifier
                     auto member_access_node = cst::new_node<cst_memberaccess>();
                     member_access_node->num_pointers = count; // signal dereference
 
-                    // add base identifier with deref info
                     mark(expr.at(i));
                     auto base_id = cst::new_node<cst_identifier>();
                     base_id->content = expr.at(i).lexeme;
@@ -533,7 +552,6 @@ namespace occult {
 
                     i++; // advance past identifier
 
-                    // parse member chain
                     while (i < expr.size() && expr.at(i).tt == period_tt) {
                         i++; // consume period
                         if (i >= expr.size() || expr.at(i).tt != identifier_tt) {
@@ -813,7 +831,6 @@ namespace occult {
                         throw parsing_error("unmatched '(' in cast expression", expr.at(type_i), pos, std::source_location::current().function_name());
                     }
 
-                    // parse as a normal expression
                     auto inner_expr = parse_expression(arg_tokens);
 
                     if (inner_expr.empty()) {
@@ -987,10 +1004,37 @@ namespace occult {
         return node;
     }
 
+    // `a::b::T` naming a known struct: one identifier token, so the paths for a
+    // single type name take it (`mod::T` has paths of its own)
+    void parser::merge_qualified_type() {
+        if (!match(peek(), identifier_tt)) {
+            return;
+        }
+        std::string name = peek().lexeme;
+        std::size_t k = 1;
+        std::size_t best_k = 0;
+        std::string best;
+        while (pos + k + 1 < stream.size() && stream[pos + k].tt == scope_resolution_tt && stream[pos + k + 1].tt == identifier_tt) {
+            name += "::" + stream[pos + k + 1].lexeme;
+            k += 2;
+            if (custom_type_map.contains(name)) {
+                best = name;
+                best_k = k;
+            }
+        }
+        if (best_k > 3) {
+            token_t merged = stream[pos];
+            merged.lexeme = best;
+            stream.erase(stream.begin() + static_cast<std::ptrdiff_t>(pos), stream.begin() + static_cast<std::ptrdiff_t>(pos + best_k));
+            stream.insert(stream.begin() + static_cast<std::ptrdiff_t>(pos), merged);
+        }
+    }
+
     std::unique_ptr<cst> parser::parse_datatype() {
         while (match(peek(), const_keyword_tt)) {
             consume();
         }
+        merge_qualified_type();
 
         if (match(peek(), identifier_tt)) {
             if (auto it = type_aliases.find(peek().lexeme); it != type_aliases.end()) {
@@ -1012,8 +1056,10 @@ namespace occult {
         }
 
         if (const auto it = datatype_map.find(peek().tt); it != datatype_map.end()) {
+            const bool is_char = peek().tt == char_keyword_tt;
             consume();
             auto node = it->second();
+            node->is_char = is_char; // `char` is an int8 the linter keeps apart
 
             if (match(peek(), reference_operator_tt)) {
                 consume();
@@ -1406,7 +1452,6 @@ namespace occult {
             }
 
             parse_expression_until(node->get_children().at(1).get(), semicolon_tt);
-            // parse the expression until the semicolon
         }
 
         if (match(peek(), semicolon_tt)) { // end of declaration
@@ -1468,7 +1513,6 @@ namespace occult {
             }
 
             parse_expression_until(node->get_children().at(1).get(), semicolon_tt);
-            // parse the expression until the semicolon
         }
 
         if (match(peek(), semicolon_tt)) { // end of declaration
@@ -1487,7 +1531,6 @@ namespace occult {
         auto if_node = cst::new_node<cst_ifstmt>();
 
         parse_expression_until(if_node.get(), left_curly_bracket_tt);
-        // parse the expression until the left curly bracket
 
         auto body = parse_block();
         if_node->add_child(std::move(body));
@@ -1509,7 +1552,6 @@ namespace occult {
         auto elseif_node = cst::new_node<cst_elseifstmt>();
 
         parse_expression_until(elseif_node.get(), left_curly_bracket_tt);
-        // parse the expression until the left curly bracket
 
         auto body = parse_block();
         elseif_node->add_child(std::move(body));
@@ -1608,7 +1650,6 @@ namespace occult {
         auto while_node = cst::new_node<cst_whilestmt>();
 
         parse_expression_until(while_node.get(), left_curly_bracket_tt);
-        // parse the expression until the left curly bracket
 
         auto body = parse_block();
         while_node->add_child(std::move(body));
@@ -1657,17 +1698,23 @@ namespace occult {
     }
 
     std::unique_ptr<cst_forstmt> parser::parse_regular_for(std::unique_ptr<cst_forstmt> existing_for_node) {
-        // for expr when condition do expr {}
-        const auto when_pos = find_first_token(stream.begin() + pos, stream.end(), when_keyword_tt);
-        stream.insert(stream.begin() + pos + when_pos, token_t(stream.at(pos).line, stream.at(pos).column + 1, ";", semicolon_tt));
+        // for expr when condition do expr {}: each part gets a `;` before the keyword
+        // that ends it, unless it has one already (a generic body is parsed again)
+        auto semicolon_before = [&](std::ptrdiff_t at) -> std::ptrdiff_t {
+            if (at > 0 && stream.at(pos + at - 1).tt == semicolon_tt) {
+                return at - 1;
+            }
+            stream.insert(stream.begin() + pos + at, token_t(stream.at(pos).line, stream.at(pos).column + 1, ";", semicolon_tt));
+            return at;
+        };
+        semicolon_before(find_first_token(stream.begin() + pos, stream.end(), when_keyword_tt));
 
         existing_for_node->add_child(parse_keyword());
 
         if (match(peek(), when_keyword_tt)) {
             consume(); // consume when
 
-            const auto do_pos = find_first_token(stream.begin() + pos, stream.end(), do_keyword_tt);
-            stream.insert(stream.begin() + pos + do_pos, token_t(stream.at(pos).line, stream.at(pos).column + 1, ";", semicolon_tt));
+            const auto do_pos = semicolon_before(find_first_token(stream.begin() + pos, stream.end(), do_keyword_tt));
             std::vector<token_t> sub_stream = {stream.begin() + pos, stream.begin() + pos + do_pos + 2};
             pos += do_pos + 1;
             auto converted_rpn = parse_expression(sub_stream);
@@ -1683,8 +1730,7 @@ namespace occult {
             if (match(peek(), do_keyword_tt)) {
                 consume(); // consume do
 
-                const auto left_curly_bracket_pos = find_first_token(stream.begin() + pos, stream.end(), left_curly_bracket_tt);
-                stream.insert(stream.begin() + pos + left_curly_bracket_pos, token_t(stream.at(pos).line, stream.at(pos).column + 1, ";", semicolon_tt));
+                semicolon_before(find_first_token(stream.begin() + pos, stream.end(), left_curly_bracket_tt));
 
                 auto foriter_node = cst::new_node<cst_foriterexpr>();
 
@@ -1705,7 +1751,9 @@ namespace occult {
         throw parsing_error("when", peek(), pos, std::source_location::current().function_name());
     }
 
-    std::unique_ptr<cst_forstmt> parser::parse_for() { // for expr; in expr; { }
+    // for T i = a when cond do step { }; `for T x in ...` was rewritten
+    // before this by rewrite_for_in
+    std::unique_ptr<cst_forstmt> parser::parse_for() {
         consume();
 
         auto for_node = cst::new_node<cst_forstmt>();
@@ -1714,33 +1762,7 @@ namespace occult {
             return parse_regular_for(std::move(for_node));
         }
 
-        const auto in_pos = find_first_token(stream.begin() + pos, stream.end(), in_keyword_tt);
-
-        // we're going to insert a semicolon
-        stream.insert(stream.begin() + pos + in_pos, token_t(stream.at(pos).line, stream.at(pos).column + 1, ";", semicolon_tt));
-
-        for_node->add_child(parse_keyword()); // first expr
-
-        if (match(peek(), in_keyword_tt)) {
-            consume();
-
-            if (match(peek(), identifier_tt) && peek(1).tt != left_paren_tt) {
-                for_node->add_child(parse_identifier());
-            }
-            else {
-                const auto left_curly_bracket_pos = find_first_token(stream.begin() + pos, stream.end(), left_curly_bracket_tt);
-                stream.insert(stream.begin() + pos + left_curly_bracket_pos, token_t(stream.at(pos).line, stream.at(pos).column + 1, ";", semicolon_tt));
-
-                for_node->add_child(parse_keyword()); // 2nd expr
-            }
-
-            auto body = parse_block();
-            for_node->add_child(std::move(body));
-
-            return for_node;
-        }
-
-        throw parsing_error("in", peek(), pos, std::source_location::current().function_name());
+        throw parsing_error("`when` or `in` in the for loop", peek(), pos, std::source_location::current().function_name());
     }
 
     std::unique_ptr<cst_array> parser::parse_array() { // array <dimensions> <datatype> <identifier> = { ... };
@@ -1757,7 +1779,6 @@ namespace occult {
             }
 
             const auto dimension_size = from_numerical_string<std::size_t>(peek().lexeme);
-            // get dimension and store for later
             dimensions.push_back(dimension_size);
             consume(); // consume the number literal
 
@@ -1781,7 +1802,6 @@ namespace occult {
             throw parsing_error("valid <datatype>", peek(), pos, std::source_location::current().function_name());
         }
 
-        // parse datatype and identifier
         node->add_child(parse_datatype());
 
         auto dimensions_count = cst::new_node<cst_dimensions_count>(std::to_string(dimensions.size()));
@@ -1878,7 +1898,12 @@ namespace occult {
 
         auto identifier_node = parse_identifier();
         struct_node->content = identifier_node->content;
-        custom_type_map.insert({identifier_node->content, struct_node.get()});
+        if (forward_struct_names.erase(identifier_node->content)) {
+            custom_type_map[identifier_node->content] = struct_node.get(); // replaces the placeholder
+        }
+        else {
+            custom_type_map.insert({identifier_node->content, struct_node.get()});
+        }
 
         struct_node->add_child(std::move(identifier_node));
 
@@ -2047,12 +2072,39 @@ namespace occult {
         enum_node->content = enum_name;
         enum_node->add_child(std::move(name_node));
 
+        // `enum Kind : u8 { ... }`: the integer type it is stored as
+        std::string width;
+        std::int64_t min_value = INT64_MIN, max_value = INT64_MAX;
+        if (match(peek(), colon_tt)) {
+            consume();
+            static const std::unordered_map<token_type, std::tuple<std::string, std::string, std::int64_t, std::int64_t>> widths = {
+                {uint8_keyword_tt, {"u8", "uint8", 0, 255}},
+                {uint16_keyword_tt, {"u16", "uint16", 0, 65535}},
+                {uint32_keyword_tt, {"u32", "uint32", 0, 4294967295LL}},
+                {uint64_keyword_tt, {"u64", "uint64", 0, INT64_MAX}},
+                {int8_keyword_tt, {"i8", "int8", -128, 127}},
+                {int16_keyword_tt, {"i16", "int16", -32768, 32767}},
+                {int32_keyword_tt, {"i32", "int32", INT32_MIN, INT32_MAX}},
+                {int64_keyword_tt, {"i64", "int64", INT64_MIN, INT64_MAX}},
+            };
+            auto w = widths.find(peek().tt);
+            if (w == widths.end()) {
+                throw parsing_error("an integer type after `:`, such as u8", peek(), pos, std::source_location::current().function_name());
+            }
+            width = std::get<0>(w->second);
+            min_value = std::get<2>(w->second);
+            max_value = std::get<3>(w->second);
+            enum_storage_type[enum_node.get()] = std::get<1>(w->second);
+            consume();
+        }
+
         if (!match(peek(), left_curly_bracket_tt)) {
             throw parsing_error("{ in enum declaration", peek(), pos, std::source_location::current().function_name());
         }
         consume(); // consume '{'
 
         std::unordered_map<std::string, std::int64_t> members;
+        std::vector<std::pair<std::string, std::int64_t>> ordered_members;
         std::int64_t next_value = 0;
 
         while (!match(peek(), right_curly_bracket_tt)) {
@@ -2072,8 +2124,13 @@ namespace occult {
                 consume();
             }
 
+            if (next_value < min_value || next_value > max_value) {
+                throw parsing_error("a value that fits " + width, previous(), pos, std::source_location::current().function_name())
+                    .with_message("`" + member_name + "` = " + std::to_string(next_value) + " doesn't fit in " + width);
+            }
             member_node->content = member_name;
             members[member_name] = next_value;
+            ordered_members.push_back({member_name, next_value});
 
             auto value_node = cst::new_node<cst_numberliteral>(std::to_string(next_value));
             member_node->add_child(std::move(value_node));
@@ -2093,8 +2150,1124 @@ namespace occult {
 
         enum_definitions[enum_name] = members;
         custom_type_map.insert({enum_name, enum_node.get()});
+        plain_enums[current_module_prefix() + enum_name] = {width, ordered_members};
 
         return enum_node;
+    }
+
+    // ---- tagged unions and match ----
+
+    std::vector<token_t> parser::lex_snippet(const std::string& src, const token_t& at) const {
+        lexer l(src);
+        auto toks = l.analyze();
+        while (!toks.empty() && toks.back().tt == end_of_file_tt) {
+            toks.pop_back();
+        }
+        for (auto& t : toks) {
+            t.line = at.line;
+            t.column = at.column;
+        }
+        return toks;
+    }
+
+    // `written` as seen from the current module: the innermost enclosing
+    // module that declares it wins
+    const tagged_enum* parser::resolve_tagged_enum(const std::string& written) const {
+        for (std::size_t k = module_prefix_stack.size() + 1; k-- > 0;) {
+            std::string prefix;
+            for (std::size_t m = 0; m < k; ++m) {
+                prefix += module_prefix_stack[m] + "::";
+            }
+            if (auto it = tagged_enums.find(prefix + written); it != tagged_enums.end()) {
+                return &it->second;
+            }
+        }
+        return nullptr;
+    }
+
+    namespace {
+        std::size_t closing_brace(const std::vector<token_t>& s, std::size_t open) {
+            int depth = 0;
+            for (std::size_t i = open; i < s.size(); ++i) {
+                if (s[i].tt == left_curly_bracket_tt) {
+                    ++depth;
+                }
+                else if (s[i].tt == right_curly_bracket_tt && --depth == 0) {
+                    return i;
+                }
+            }
+            return std::string::npos;
+        }
+
+        std::string join_lexemes(const std::vector<token_t>& s, std::size_t from, std::size_t to) {
+            std::string out;
+            for (std::size_t i = from; i < to; ++i) {
+                if (!out.empty()) {
+                    out += ' ';
+                }
+                out += s[i].tt == string_literal_tt ? "\"" + s[i].lexeme + "\"" : s[i].lexeme;
+            }
+            return out;
+        }
+    } // namespace
+
+    // `__var name = expr;`, made by rewrites: a declaration whose type the
+    // linter and code generator take from the expression
+    std::unique_ptr<cst> parser::parse_inferred_decl() {
+        consume(); // __var
+        auto node = cst::new_node<cst_struct>();
+        node->content = "__auto";
+        node->add_child(parse_identifier());
+        node->add_child(parse_assignment());
+        parse_expression_until(node->get_children().at(1).get(), semicolon_tt);
+        if (!match(peek(), semicolon_tt)) {
+            throw parsing_error(";", peek(), pos, std::source_location::current().function_name());
+        }
+        consume();
+        return node;
+    }
+
+    // ---- struct literals ----
+
+    namespace {
+        // the fields of a struct from its declaration's tokens, `{` at `open`
+        std::vector<literal_field> fields_from_tokens(const std::vector<token_t>& s, std::size_t open) {
+            std::vector<literal_field> out;
+            int depth = 0, group = -1, groups = 0;
+            bool array = false;
+            for (std::size_t i = open; i < s.size(); ++i) {
+                const auto tt = s[i].tt;
+                if (tt == left_curly_bracket_tt) {
+                    if (++depth == 2) {
+                        group = groups++; // union { ... }
+                    }
+                }
+                else if (tt == right_curly_bracket_tt) {
+                    if (--depth == 0) {
+                        break;
+                    }
+                    group = -1;
+                }
+                else if (tt == array_keyword_tt) {
+                    array = true;
+                }
+                else if (tt == semicolon_tt && i > 0 && s[i - 1].tt == identifier_tt) {
+                    out.push_back({s[i - 1].lexeme, depth == 2 ? group : -1, array});
+                    array = false;
+                }
+            }
+            return out;
+        }
+
+        // `Box<i64>::Some` -> `Box::Some`
+        std::string strip_type_args(const std::vector<token_t>& path) {
+            std::string out;
+            int depth = 0;
+            for (const auto& t : path) {
+                if (t.tt == less_than_operator_tt) ++depth;
+                else if (t.tt == greater_than_operator_tt) --depth;
+                else if (t.tt == bitwise_rshift_tt) depth -= 2;
+                else if (depth == 0) out += t.lexeme;
+            }
+            return out;
+        }
+    } // namespace
+
+    // the fields of the struct `written` names, looked up as the current
+    // module sees it, then among generic templates and the rest of this file
+    std::optional<std::vector<literal_field>> parser::literal_fields(const std::string& written) const {
+        for (std::size_t k = module_prefix_stack.size() + 1; k-- > 0;) {
+            std::string prefix;
+            for (std::size_t m = 0; m < k; ++m) {
+                prefix += module_prefix_stack[m] + "::";
+            }
+            auto it = custom_type_map.find(prefix + written);
+            if (it == custom_type_map.end() || it->second == nullptr || it->second->get_type() != cst_type::structure) {
+                continue;
+            }
+            std::vector<literal_field> out;
+            int groups = 0;
+            for (const auto& c : it->second->get_children()) {
+                if (c->get_type() == cst_type::union_group) {
+                    for (const auto& m : c->get_children()) {
+                        if (!m->get_children().empty()) {
+                            out.push_back({m->get_children().front()->content, groups, m->get_type() == cst_type::array});
+                        }
+                    }
+                    ++groups;
+                }
+                else if (c->get_type() != cst_type::identifier && !c->get_children().empty()) {
+                    out.push_back({c->get_children().front()->content, -1, c->get_type() == cst_type::array});
+                }
+            }
+            return out;
+        }
+        if (auto it = generic_struct_templates.find(written); it != generic_struct_templates.end()) {
+            const auto& toks = it->second.tokens;
+            for (std::size_t i = 0; i < toks.size(); ++i) {
+                if (toks[i].tt == left_curly_bracket_tt) {
+                    return fields_from_tokens(toks, i);
+                }
+            }
+        }
+        const std::string last = written.substr(written.rfind(':') == std::string::npos ? 0 : written.rfind(':') + 1);
+        for (std::size_t i = 0; i + 2 < stream.size(); ++i) {
+            if (stream[i].tt == struct_keyword_tt && stream[i + 1].lexeme == last && stream[i + 2].tt == left_curly_bracket_tt) {
+                return fields_from_tokens(stream, i + 2);
+            }
+        }
+        return std::nullopt;
+    }
+
+    // A statement holding `Type { field = value, ... }` becomes a temporary,
+    // its fields set one by one, ahead of the statement, which then uses the
+    // temporary. `Union::Variant { ... }` becomes the variant's constructor
+    // call, with the arguments in declaration order. Control-flow headers are
+    // left alone, except for literals inside parentheses in a condition.
+    bool parser::rewrite_struct_literals() {
+        if (peek().tt == if_keyword_tt || peek().tt == elseif_keyword_tt || peek().tt == while_keyword_tt) {
+            int depth = 0;
+            bool any = false;
+            std::size_t open = pos + 1;
+            for (; open < stream.size(); ++open) {
+                const auto tt = stream[open].tt;
+                if (tt == left_paren_tt || tt == left_bracket_tt) ++depth;
+                else if (tt == right_paren_tt || tt == right_bracket_tt) --depth;
+                else if (tt == left_curly_bracket_tt && depth == 0) break;
+                else if (tt == left_curly_bracket_tt) any = true;
+                else if (tt == semicolon_tt || tt == end_of_file_tt) return false;
+            }
+            if (!any || open >= stream.size()) {
+                return false;
+            }
+            // a struct's temporary can go before a plain `if`, which runs its
+            // condition once; not before `while` or `elseif`
+            const bool can_hoist = peek().tt == if_keyword_tt && (pos == 0 || stream[pos - 1].tt != else_keyword_tt);
+            std::vector<token_t> hoisted;
+            auto rewritten = lower_struct_literals(std::vector<token_t>(stream.begin() + pos + 1, stream.begin() + open), hoisted, !can_hoist);
+            stream.erase(stream.begin() + pos + 1, stream.begin() + open);
+            stream.insert(stream.begin() + pos + 1, rewritten.begin(), rewritten.end());
+            stream.insert(stream.begin() + pos, hoisted.begin(), hoisted.end());
+            return true;
+        }
+        switch (peek().tt) {
+            case if_keyword_tt: case else_keyword_tt: case elseif_keyword_tt: case loop_keyword_tt: case while_keyword_tt:
+            case for_keyword_tt: case switch_keyword_tt: case case_keyword_tt: case default_keyword_tt: case try_keyword_tt:
+            case catch_keyword_tt: case finally_keyword_tt: case defer_keyword_tt: case asm_keyword_tt: case struct_keyword_tt:
+            case enum_keyword_tt: case union_keyword_tt: case function_keyword_tt: case generic_keyword_tt: case module_keyword_tt:
+            case import_keyword_tt: case include_keyword_tt: case goto_keyword_tt: case break_keyword_tt: case continue_keyword_tt:
+            case type_keyword_tt: case export_keyword_tt: case extern_keyword_tt: case error_keyword_tt: case left_curly_bracket_tt: case right_curly_bracket_tt:
+            case end_of_file_tt:
+                return false;
+            default:
+                break;
+        }
+        // find the statement's `;`, giving up at a `{` that opens a block
+        int depth = 0;
+        bool any = false;
+        std::size_t end = pos;
+        for (; end < stream.size(); ++end) {
+            const auto tt = stream[end].tt;
+            if (tt == left_curly_bracket_tt) {
+                const bool literal = end > pos && (stream[end - 1].tt == identifier_tt || stream[end - 1].tt == greater_than_operator_tt) &&
+                                     end + 1 < stream.size() &&
+                                     (stream[end + 1].tt == right_curly_bracket_tt || (end + 2 < stream.size() && stream[end + 1].tt == identifier_tt && stream[end + 2].tt == assignment_tt));
+                if (!literal && depth == 0) {
+                    return false;
+                }
+                any |= literal;
+                ++depth;
+            }
+            else if (tt == left_paren_tt || tt == left_bracket_tt) {
+                ++depth;
+            }
+            else if (tt == right_curly_bracket_tt || tt == right_paren_tt || tt == right_bracket_tt) {
+                if (--depth < 0) {
+                    return false;
+                }
+            }
+            else if (tt == semicolon_tt && depth == 0) {
+                break;
+            }
+            else if (tt == end_of_file_tt) {
+                return false;
+            }
+        }
+        if (!any || end >= stream.size()) {
+            return false;
+        }
+        std::vector<token_t> hoisted;
+        auto rewritten = lower_struct_literals(std::vector<token_t>(stream.begin() + pos, stream.begin() + end), hoisted);
+        hoisted.insert(hoisted.end(), rewritten.begin(), rewritten.end());
+        stream.erase(stream.begin() + pos, stream.begin() + end);
+        stream.insert(stream.begin() + pos, hoisted.begin(), hoisted.end());
+        return true;
+    }
+
+    std::vector<token_t> parser::lower_struct_literals(const std::vector<token_t>& in, std::vector<token_t>& hoisted, bool in_header) {
+        std::vector<token_t> out;
+        for (std::size_t i = 0; i < in.size(); ++i) {
+            const bool opens = in[i].tt == left_curly_bracket_tt && i > 0 && i + 1 < in.size() &&
+                               (in[i + 1].tt == right_curly_bracket_tt || (i + 2 < in.size() && in[i + 1].tt == identifier_tt && in[i + 2].tt == assignment_tt));
+            if (!opens) {
+                out.push_back(in[i]);
+                continue;
+            }
+            // the type path before the `{`: Name, a::Name, Box<T>, U<T>::V
+            std::size_t b = i;
+            for (;;) {
+                if (b > 0 && in[b - 1].tt == greater_than_operator_tt) {
+                    int d = 0;
+                    std::size_t k = b;
+                    while (k-- > 0) {
+                        if (in[k].tt == greater_than_operator_tt) ++d;
+                        else if (in[k].tt == bitwise_rshift_tt) d += 2;
+                        else if (in[k].tt == less_than_operator_tt && --d == 0) break;
+                    }
+                    if (k == SIZE_MAX || k == 0) break;
+                    b = k;
+                }
+                if (b == 0 || in[b - 1].tt != identifier_tt) {
+                    break;
+                }
+                --b;
+                if (b >= 2 && in[b - 1].tt == scope_resolution_tt && (in[b - 2].tt == identifier_tt || in[b - 2].tt == greater_than_operator_tt)) {
+                    --b;
+                    continue;
+                }
+                break;
+            }
+            if (b == i || in[b].tt != identifier_tt) {
+                out.push_back(in[i]);
+                continue;
+            }
+            const std::vector<token_t> path(in.begin() + b, in.begin() + i);
+            const std::string type_text = join_lexemes(in, b, i);
+            out.resize(out.size() - (i - b));
+            const std::size_t close = closing_brace(in, i);
+            if (close == std::string::npos) {
+                throw parsing_error("} closing the literal", in[i], pos, std::source_location::current().function_name());
+            }
+
+            // the fields as written: `name = value` separated by commas
+            struct given {
+                token_t name;
+                std::vector<token_t> value;
+            };
+            std::vector<given> fields;
+            for (std::size_t j = i + 1; j < close;) {
+                if (in[j].tt != identifier_tt || j + 1 >= close || in[j + 1].tt != assignment_tt) {
+                    throw parsing_error("`field = value`", in[j], pos, std::source_location::current().function_name());
+                }
+                given g{in[j], {}};
+                std::size_t k = j + 2;
+                int d = 0;
+                for (; k < close; ++k) {
+                    const auto tt = in[k].tt;
+                    if (tt == left_paren_tt || tt == left_bracket_tt || tt == left_curly_bracket_tt) ++d;
+                    else if (tt == right_paren_tt || tt == right_bracket_tt || tt == right_curly_bracket_tt) --d;
+                    // a comma before `name =` starts the next field; commas in
+                    // `f<A, B>(x)` don't
+                    else if (tt == comma_tt && d == 0 && (k + 1 == close || (k + 2 < close && in[k + 1].tt == identifier_tt && in[k + 2].tt == assignment_tt))) break;
+                }
+                if (k == j + 2) {
+                    throw parsing_error("a value for `" + in[j].lexeme + "`", in[k], pos, std::source_location::current().function_name());
+                }
+                g.value = lower_struct_literals(std::vector<token_t>(in.begin() + j + 2, in.begin() + k), hoisted, in_header);
+                fields.push_back(std::move(g));
+                j = k < close ? k + 1 : k;
+            }
+
+            // a variant of a tagged union, or a struct
+            const std::string stripped = strip_type_args(path);
+            const tagged_enum* e = nullptr;
+            std::string variant;
+            if (const auto cut = stripped.rfind("::"); cut != std::string::npos) {
+                e = resolve_tagged_enum(stripped.substr(0, cut));
+                variant = stripped.substr(cut + 2);
+            }
+            std::vector<literal_field> declared;
+            std::string what = "`" + type_text + "`";
+            if (e) {
+                auto v = std::find_if(e->variants.begin(), e->variants.end(), [&](const tagged_variant& tv) { return tv.name == variant; });
+                if (v == e->variants.end()) {
+                    throw parsing_error("a variant", in[b], pos, std::source_location::current().function_name())
+                        .with_message("`" + e->qualified + "` has no variant `" + variant + "`");
+                }
+                if (v->has_payload) {
+                    const std::string base = e->qualified.substr(e->qualified.rfind(':') == std::string::npos ? 0 : e->qualified.rfind(':') + 1);
+                    auto f = literal_fields(base + "__" + variant);
+                    if (!f) {
+                        throw parsing_error("a variant", in[b], pos, std::source_location::current().function_name())
+                            .with_message("can't find the fields of `" + type_text + "`");
+                    }
+                    declared = std::move(*f);
+                }
+            }
+            else {
+                auto f = literal_fields(stripped);
+                if (!f) {
+                    throw parsing_error("a struct", in[b], pos, std::source_location::current().function_name())
+                        .with_message("`" + type_text + "` isn't a struct or a union variant, so `" + type_text + " { ... }` can't build one");
+                }
+                declared = std::move(*f);
+            }
+
+            // every field set once, one per union { }, none that don't exist
+            std::vector<const given*> by_field(declared.size(), nullptr);
+            for (const auto& g : fields) {
+                auto d = std::find_if(declared.begin(), declared.end(), [&](const literal_field& lf) { return lf.name == g.name.lexeme; });
+                if (d == declared.end()) {
+                    throw parsing_error("a field", g.name, pos, std::source_location::current().function_name())
+                        .with_message(what + " has no field `" + g.name.lexeme + "`");
+                }
+                const std::size_t at = d - declared.begin();
+                if (by_field[at]) {
+                    throw parsing_error("a field", g.name, pos, std::source_location::current().function_name())
+                        .with_message("`" + g.name.lexeme + "` is set twice in this " + what + " literal");
+                }
+                if (d->is_array) {
+                    throw parsing_error("a field", g.name, pos, std::source_location::current().function_name())
+                        .with_message("`" + g.name.lexeme + "` is an array, which a literal can't set; build " + what + " field by field");
+                }
+                if (d->group >= 0) {
+                    for (std::size_t o = 0; o < declared.size(); ++o) {
+                        if (by_field[o] && declared[o].group == d->group) {
+                            throw parsing_error("a field", g.name, pos, std::source_location::current().function_name())
+                                .with_message("`" + declared[o].name + "` and `" + g.name.lexeme + "` share a union in " + what + "; set one of them");
+                        }
+                    }
+                }
+                by_field[at] = &g;
+            }
+            std::vector<bool> group_set;
+            for (std::size_t o = 0; o < declared.size(); ++o) {
+                if (declared[o].group >= 0) {
+                    group_set.resize(std::max<std::size_t>(group_set.size(), declared[o].group + 1), false);
+                    if (by_field[o]) group_set[declared[o].group] = true;
+                }
+            }
+            for (std::size_t o = 0; o < declared.size(); ++o) {
+                const auto& lf = declared[o];
+                if (by_field[o] || (lf.group >= 0 && group_set[lf.group])) {
+                    continue;
+                }
+                std::string missing = "`" + lf.name + "`";
+                if (lf.group >= 0) {
+                    missing.clear();
+                    for (const auto& other : declared) {
+                        if (other.group == lf.group) {
+                            missing += (missing.empty() ? "" : " or ") + ("`" + other.name + "`");
+                        }
+                    }
+                }
+                throw parsing_error("every field", in[close], pos, std::source_location::current().function_name())
+                    .with_message("this " + what + " literal doesn't set " + missing + "; a literal must set every field");
+            }
+
+            if (e) {
+                // Union::Variant(values in declaration order)
+                out.insert(out.end(), path.begin(), path.end());
+                auto open = lex_snippet("(", in[i]);
+                out.insert(out.end(), open.begin(), open.end());
+                for (std::size_t o = 0; o < declared.size(); ++o) {
+                    if (o > 0) {
+                        auto comma = lex_snippet(",", in[i]);
+                        out.insert(out.end(), comma.begin(), comma.end());
+                    }
+                    out.insert(out.end(), by_field[o]->value.begin(), by_field[o]->value.end());
+                }
+                auto shut = lex_snippet(")", in[close]);
+                out.insert(out.end(), shut.begin(), shut.end());
+            }
+            else if (in_header) {
+                throw parsing_error("a value", in[b], pos, std::source_location::current().function_name())
+                    .with_message("a struct literal can't be used in a `while` or `else if` condition; put it in a variable first");
+            }
+            else {
+                // Type __lit_N; __lit_N.field = value; ... then __lit_N in its place
+                const std::string temp = "__lit_" + std::to_string(literal_counter++);
+                auto decl = lex_snippet(type_text + " " + temp + " ;", in[b]);
+                hoisted.insert(hoisted.end(), decl.begin(), decl.end());
+                for (const auto& g : fields) {
+                    auto lhs = lex_snippet(temp + " . " + g.name.lexeme + " =", g.name);
+                    hoisted.insert(hoisted.end(), lhs.begin(), lhs.end());
+                    hoisted.insert(hoisted.end(), g.value.begin(), g.value.end());
+                    auto semi = lex_snippet(";", g.name);
+                    hoisted.insert(hoisted.end(), semi.begin(), semi.end());
+                }
+                auto use = lex_snippet(temp, in[i]);
+                out.insert(out.end(), use.begin(), use.end());
+            }
+            i = close;
+        }
+        return out;
+    }
+
+    // for T x in a..b { }   a counting loop, b evaluated once
+    // for T x in arr { }    an array declared here: an index loop over it
+    // for T x in seq { }    anything with iter(), whose result has
+    //                       next(Iter@, T*) bool: Vector, string, your types
+    // Each becomes the loops the compiler already has, inside `if true { }`
+    // so its hidden names and the loop variable stay in the loop.
+    bool parser::rewrite_for_in() {
+        const token_t at = peek();
+        std::size_t in = 0, open = 0;
+        int depth = 0;
+        for (std::size_t i = pos + 1; i < stream.size(); ++i) {
+            const auto tt = stream[i].tt;
+            if (tt == when_keyword_tt || tt == semicolon_tt || tt == end_of_file_tt) {
+                return false; // for T i = 0 when ...
+            }
+            if (tt == left_paren_tt || tt == left_bracket_tt) ++depth;
+            else if (tt == right_paren_tt || tt == right_bracket_tt) --depth;
+            else if (tt == in_keyword_tt && depth == 0 && in == 0) in = i;
+            else if (tt == left_curly_bracket_tt && depth == 0) {
+                open = i;
+                break;
+            }
+        }
+        if (in == 0 || open == 0) {
+            return false;
+        }
+        if (stream[in - 1].tt != identifier_tt || in < pos + 3) {
+            throw parsing_error("a type and a name before `in`", stream[pos + 1], pos + 1, std::source_location::current().function_name())
+                .with_message("write the loop variable's type: `for i64 x in ...`");
+        }
+        if (open == in + 1) {
+            throw parsing_error("something to loop over after `in`", stream[open], open, std::source_location::current().function_name());
+        }
+        const std::size_t close = closing_brace(stream, open);
+        if (close == std::string::npos) {
+            throw parsing_error("} closing the for loop", stream[open], open, std::source_location::current().function_name());
+        }
+        const std::string name = stream[in - 1].lexeme;
+        const std::string n = std::to_string(for_in_counter++);
+        // the new tokens: generated text, with the source's own tokens copied
+        // in, so errors in the body keep their positions
+        std::vector<token_t> out;
+        auto emit = [&](const std::string& text) {
+            auto t = lex_snippet(text, at);
+            out.insert(out.end(), t.begin(), t.end());
+        };
+        auto copy = [&](std::size_t from, std::size_t to) { out.insert(out.end(), stream.begin() + from, stream.begin() + to); };
+        auto type = [&] { copy(pos + 1, in - 1); };
+        auto body = [&] { copy(open + 1, close); };
+
+        // a..b
+        std::size_t dots = 0;
+        depth = 0;
+        for (std::size_t i = in + 1; i + 1 < open; ++i) {
+            const auto tt = stream[i].tt;
+            if (tt == left_paren_tt || tt == left_bracket_tt) ++depth;
+            else if (tt == right_paren_tt || tt == right_bracket_tt) --depth;
+            else if (tt == period_tt && stream[i + 1].tt == period_tt && depth == 0) {
+                dots = i;
+                break;
+            }
+        }
+        if (dots != 0) {
+            if (dots == in + 1 || dots + 2 == open) {
+                throw parsing_error("a range `a..b`", stream[dots], dots, std::source_location::current().function_name())
+                    .with_message("a range needs both ends: `0..n`");
+            }
+            const std::string end = "__end_" + n;
+            emit("if true {"); type(); emit(end + " ="); copy(dots + 2, open); emit("; for"); type(); emit(name + " =");
+            copy(in + 1, dots); emit("when " + name + " < " + end + " do " + name + " += 1 {"); body(); emit("} }");
+        }
+
+        // an array declared earlier in this function: array[N] T name
+        if (out.empty() && open == in + 2 && stream[in + 1].tt == identifier_tt) {
+            const std::string& arr = stream[in + 1].lexeme;
+            for (std::size_t i = pos; i-- > 0;) {
+                if (stream[i].tt == function_keyword_tt) {
+                    break;
+                }
+                if (stream[i].tt != array_keyword_tt || i + 4 >= pos || stream[i + 1].tt != left_bracket_tt || stream[i + 3].tt != right_bracket_tt) {
+                    continue;
+                }
+                std::size_t k = i + 4;
+                while (k < pos && stream[k].tt != identifier_tt && stream[k].tt != semicolon_tt && stream[k].tt != assignment_tt) ++k;
+                // skip the element type's own tokens up to the name
+                while (k + 1 < pos && stream[k + 1].tt != semicolon_tt && stream[k + 1].tt != assignment_tt) ++k;
+                if (k < pos && stream[k].tt == identifier_tt && stream[k].lexeme == arr) {
+                    const std::string idx = "__i_" + n;
+                    emit("if true { for i64 " + idx + " = 0 when " + idx + " < " + stream[i + 2].lexeme + " do " + idx + " += 1 {"); type();
+                    emit(name + " = " + arr + " [ " + idx + " ] ;"); body(); emit("} }");
+                    break;
+                }
+            }
+        }
+
+        // iter() and next()
+        if (out.empty()) {
+            const std::string it = "__it_" + n;
+            bool plain = true; // a chain of names, calls, indexes and `.`
+            depth = 0;
+            for (std::size_t i = in + 1; i < open; ++i) {
+                const auto tt = stream[i].tt;
+                if (tt == left_paren_tt || tt == left_bracket_tt) ++depth;
+                else if (tt == right_paren_tt || tt == right_bracket_tt) --depth;
+                else if (depth == 0 && tt != identifier_tt && tt != period_tt && tt != scope_resolution_tt && tt != string_literal_tt &&
+                         tt != less_than_operator_tt && tt != greater_than_operator_tt && tt != comma_tt) plain = false;
+            }
+            emit("if true {");
+            if (plain) {
+                emit("__var " + it + " =");
+                copy(in + 1, open);
+            }
+            else {
+                emit("__var __seq_" + n + " =");
+                copy(in + 1, open);
+                emit("; __var " + it + " = __seq_" + n);
+            }
+            emit(". iter ( ) ;"); type(); emit(name + " ; while " + it + " . next ( @ " + name + " ) {"); body(); emit("} }");
+        }
+
+        stream.erase(stream.begin() + pos, stream.begin() + close + 1);
+        stream.insert(stream.begin() + pos, out.begin(), out.end());
+        return true;
+    }
+
+    // an enum written with data in its variants: point at union(enum)
+    void parser::reject_enum_payloads() {
+        std::size_t i = pos + 2;
+        if (i + 1 < stream.size() && stream[i].tt == colon_tt) {
+            i += 2;
+        }
+        if (i >= stream.size() || stream[i].tt != left_curly_bracket_tt) {
+            return;
+        }
+        const std::size_t close = closing_brace(stream, i);
+        for (std::size_t j = i + 1; j < close && j < stream.size(); ++j) {
+            if (stream[j].tt == left_curly_bracket_tt) {
+                throw parsing_error("an enum member", stream[j], j, std::source_location::current().function_name())
+                    .with_message("an enum's variants can't carry data; write `union(enum) " + stream[pos + 1].lexeme + " { ... }` for that");
+            }
+        }
+    }
+
+    // union(enum) Name { V { T a; } U } or union(Kind) Name { ... }: a struct
+    // per payload, a tagged struct holding them in a union, a constructor
+    // function per variant, and Name::tag
+    void parser::rewrite_tagged_union(std::size_t generic_start) {
+        const std::size_t start = pos;
+        // generic<T, E> union(...): every generated declaration takes the header,
+        // and every use of the union or a payload takes <T, E>
+        const bool is_generic = generic_start != SIZE_MAX;
+        std::string header, args;
+        if (is_generic) {
+            header = join_lexemes(stream, generic_start, start) + "\n";
+            for (std::size_t g = generic_start + 2; g + 1 < start; ++g) {
+                if (stream[g].tt == identifier_tt && (stream[g - 1].tt == less_than_operator_tt || stream[g - 1].tt == comma_tt)) {
+                    args += (args.empty() ? "" : ", ") + stream[g].lexeme;
+                }
+            }
+            args = "<" + args + ">";
+        }
+        std::size_t i = start + 2;
+        std::string kind_path;
+        const bool automatic = i < stream.size() && stream[i].tt == enum_keyword_tt;
+        if (automatic) {
+            ++i;
+        }
+        else {
+            while (i < stream.size() && stream[i].tt == identifier_tt) {
+                kind_path += stream[i].lexeme;
+                ++i;
+                if (i + 1 < stream.size() && stream[i].tt == scope_resolution_tt && stream[i + 1].tt == identifier_tt) {
+                    kind_path += "::";
+                    ++i;
+                    continue;
+                }
+                break;
+            }
+            if (kind_path.empty()) {
+                throw parsing_error("enum or a tag enum's name in union(...)", stream[i], i, std::source_location::current().function_name());
+            }
+        }
+        if (i >= stream.size() || stream[i].tt != right_paren_tt) {
+            throw parsing_error(") after the tag", stream[i], i, std::source_location::current().function_name());
+        }
+        ++i;
+        if (i + 1 >= stream.size() || stream[i].tt != identifier_tt || stream[i + 1].tt != left_curly_bracket_tt) {
+            throw parsing_error("a name and { for the tagged union", stream[i], i, std::source_location::current().function_name());
+        }
+        const std::string name = stream[i].lexeme;
+        const std::size_t open = i + 1;
+        const std::size_t close = closing_brace(stream, open);
+        if (close == std::string::npos) {
+            throw parsing_error("} to close the tagged union", stream[open], open, std::source_location::current().function_name());
+        }
+
+        struct field { std::string type, name; };
+        struct variant { std::string name; std::vector<field> fields; token_t at; std::int64_t value = 0; };
+        std::vector<variant> variants;
+        for (std::size_t j = open + 1; j < close;) {
+            if (stream[j].tt == comma_tt) {
+                ++j;
+                continue;
+            }
+            if (stream[j].tt != identifier_tt) {
+                throw parsing_error("a variant name", stream[j], j, std::source_location::current().function_name());
+            }
+            variant v;
+            v.name = stream[j].lexeme;
+            v.at = stream[j];
+            ++j;
+            if (j < close && stream[j].tt == assignment_tt) {
+                throw parsing_error("a variant", v.at, j, std::source_location::current().function_name())
+                    .with_message("`" + v.name + "`: a tagged union's variants take their values from its tag enum");
+            }
+            if (j < close && stream[j].tt == left_curly_bracket_tt) {
+                const std::size_t end = closing_brace(stream, j);
+                std::size_t f = j + 1;
+                for (std::size_t k = f; k < end; ++k) {
+                    if (stream[k].tt != semicolon_tt) {
+                        continue;
+                    }
+                    if (k - f < 2 || stream[k - 1].tt != identifier_tt) {
+                        throw parsing_error("a field, `type name;`", stream[f], f, std::source_location::current().function_name());
+                    }
+                    v.fields.push_back({join_lexemes(stream, f, k - 1), stream[k - 1].lexeme});
+                    f = k + 1;
+                }
+                if (f != end) {
+                    throw parsing_error("; after the field", stream[end], end, std::source_location::current().function_name());
+                }
+                j = end + 1;
+            }
+            if (v.name == "tag") {
+                throw parsing_error("a variant name", v.at, j, std::source_location::current().function_name())
+                    .with_message("a variant can't be called `tag`: Name::tag gives the active variant");
+            }
+            for (const auto& other : variants) {
+                if (other.name == v.name) {
+                    throw parsing_error("a new variant name", v.at, j, std::source_location::current().function_name())
+                        .with_message("`" + v.name + "` is declared twice");
+                }
+            }
+            variants.push_back(std::move(v));
+        }
+        if (variants.empty()) {
+            throw parsing_error("a variant", stream[close], close, std::source_location::current().function_name()).with_message("a tagged union needs at least one variant");
+        }
+
+        // the tag: Kind's values and width, or numbered here at the smallest width
+        std::string tag_type;
+        if (automatic) {
+            for (std::size_t k = 0; k < variants.size(); ++k) {
+                variants[k].value = static_cast<std::int64_t>(k);
+            }
+            tag_type = variants.size() <= 256 ? "u8" : variants.size() <= 65536 ? "u16" : "u32";
+        }
+        else {
+            const plain_enum* kind = resolve_plain_enum(kind_path);
+            if (!kind) {
+                throw parsing_error("an enum", stream[start + 2], start, std::source_location::current().function_name())
+                    .with_message("`" + kind_path + "` is not an enum declared before this union");
+            }
+            tag_type = kind->width.empty() ? "i64" : kind->width;
+            std::vector<bool> used(kind->members.size(), false);
+            for (auto& v : variants) {
+                std::size_t k = 0;
+                while (k < kind->members.size() && kind->members[k].first != v.name) ++k;
+                if (k == kind->members.size()) {
+                    throw parsing_error("a variant of " + kind_path, v.at, start, std::source_location::current().function_name())
+                        .with_message("`" + v.name + "` is not in " + kind_path);
+                }
+                used[k] = true;
+                v.value = kind->members[k].second;
+            }
+            std::string missing;
+            for (std::size_t k = 0; k < used.size(); ++k) {
+                if (!used[k]) missing += (missing.empty() ? "" : ", ") + kind->members[k].first;
+            }
+            if (!missing.empty()) {
+                throw parsing_error("a variant for every member of " + kind_path, stream[open], start, std::source_location::current().function_name())
+                    .with_message(name + " has no variant for " + missing + " from " + kind_path);
+            }
+        }
+
+        // a placeholder, so a payload can point back at the union (Add { Expr* l; })
+        if (!is_generic && !custom_type_map.contains(name)) {
+            auto placeholder = cst::new_node<cst_struct>();
+            placeholder->content = name;
+            custom_type_map[name] = placeholder.get();
+            forward_struct_nodes.push_back(std::move(placeholder));
+            forward_struct_names.insert(name);
+        }
+
+        tagged_enum info;
+        info.qualified = current_module_prefix() + name;
+        info.generic = is_generic;
+        const std::string self = name + args;
+        std::string src;
+        bool any_payload = false;
+        for (const auto& v : variants) {
+            info.variants.push_back({v.name, !v.fields.empty(), v.value});
+            if (!v.fields.empty()) {
+                any_payload = true;
+                src += header + "struct " + name + "__" + v.name + " { ";
+                for (const auto& f : v.fields) {
+                    src += f.type + " " + f.name + "; ";
+                }
+                src += "}\n";
+            }
+        }
+        src += header + "struct " + name + " { " + tag_type + " __tag; ";
+        if (any_payload) {
+            src += "union { ";
+            for (const auto& v : variants) {
+                if (!v.fields.empty()) {
+                    src += name + "__" + v.name + args + " " + v.name + "; ";
+                }
+            }
+            src += "} ";
+        }
+        src += "}\n";
+        for (const auto& v : variants) {
+            src += header + "fn " + name + "::" + v.name + "(";
+            for (std::size_t f = 0; f < v.fields.size(); ++f) {
+                src += (f ? ", " : "") + v.fields[f].type + " " + v.fields[f].name;
+            }
+            src += ") " + self + " { " + self + " __v; __v.__tag = " + std::to_string(v.value) + "; ";
+            for (const auto& f : v.fields) {
+                src += "__v." + v.name + "." + f.name + " = " + f.name + "; ";
+            }
+            src += "return __v; }\n";
+        }
+        src += header + "fn " + name + "::tag(" + self + "@ s) i64 { return s.__tag; }\n";
+        tagged_enums[info.qualified] = std::move(info);
+
+        const std::size_t from = is_generic ? generic_start : start;
+        auto toks = lex_snippet(src, stream[from]);
+        stream.erase(stream.begin() + from, stream.begin() + close + 1);
+        stream.insert(stream.begin() + from, toks.begin(), toks.end());
+        pos = from;
+        brace_balance = count_braces(stream);
+    }
+
+    const plain_enum* parser::resolve_plain_enum(const std::string& written) const {
+        for (std::size_t k = module_prefix_stack.size() + 1; k-- > 0;) {
+            std::string prefix;
+            for (std::size_t m = 0; m < k; ++m) {
+                prefix += module_prefix_stack[m] + "::";
+            }
+            if (auto it = plain_enums.find(prefix + written); it != plain_enums.end()) {
+                return &it->second;
+            }
+        }
+        return nullptr;
+    }
+
+    // `match subject {` at the start of a statement; `match` stays usable as a name
+    bool parser::at_match_statement() {
+        if (!match(peek(), identifier_tt) || peek().lexeme != "match") {
+            return false;
+        }
+        const auto next = peek(1).tt;
+        if (next == assignment_tt || next == period_tt || next == left_bracket_tt || next == semicolon_tt ||
+            next == add_assign_tt || next == sub_assign_tt || next == left_curly_bracket_tt) {
+            return false;
+        }
+        int depth = 0;
+        for (std::size_t i = pos + 1; i < stream.size(); ++i) {
+            const auto tt = stream[i].tt;
+            if (tt == left_paren_tt || tt == left_bracket_tt) {
+                ++depth;
+            }
+            else if (tt == right_paren_tt || tt == right_bracket_tt) {
+                --depth;
+            }
+            else if (depth == 0 && tt == left_curly_bracket_tt) {
+                return true;
+            }
+            else if (depth == 0 && (tt == semicolon_tt || tt == end_of_file_tt)) {
+                return false;
+            }
+        }
+        return false;
+    }
+
+    // match s { Circle c { ... } Rect { ... } else { ... } } becomes
+    // if s.__tag == 0 { Shape__Circle c = s.Circle; ... } else if ...
+    void parser::rewrite_match() {
+        const std::size_t start = pos;
+        const token_t at = stream[start];
+        std::size_t open = start + 1;
+        for (int depth = 0; open < stream.size(); ++open) {
+            const auto tt = stream[open].tt;
+            if (tt == left_paren_tt || tt == left_bracket_tt) ++depth;
+            else if (tt == right_paren_tt || tt == right_bracket_tt) --depth;
+            else if (depth == 0 && tt == left_curly_bracket_tt) break;
+        }
+        const std::size_t close = closing_brace(stream, open);
+        if (open == start + 1 || close == std::string::npos) {
+            throw parsing_error("a value to match on", stream[start + 1], start, std::source_location::current().function_name());
+        }
+
+        struct arm { std::string path, variant, binder; std::size_t body_open, body_close; token_t at; bool by_ref = false; };
+        std::vector<arm> arms;
+        std::size_t else_open = 0, else_close = 0;
+        for (std::size_t i = open + 1; i < close;) {
+            if (stream[i].tt == comma_tt) {
+                ++i;
+                continue;
+            }
+            if (else_open) {
+                throw parsing_error("}", stream[i], i, std::source_location::current().function_name()).with_message("`else` has to be the last arm of a match");
+            }
+            if (stream[i].tt == else_keyword_tt) {
+                if (i + 1 >= close || stream[i + 1].tt != left_curly_bracket_tt) {
+                    throw parsing_error("{ after else", stream[i], i, std::source_location::current().function_name());
+                }
+                else_open = i + 1;
+                else_close = closing_brace(stream, else_open);
+                i = else_close + 1;
+                continue;
+            }
+            if (stream[i].tt != identifier_tt) {
+                throw parsing_error("a variant name", stream[i], i, std::source_location::current().function_name());
+            }
+            arm a;
+            a.at = stream[i];
+            std::vector<std::string> parts{stream[i].lexeme};
+            ++i;
+            auto skip_type_args = [&]() {
+                // Option<i64>::Some: the arguments don't change which union it is
+                if (i < close && stream[i].tt == less_than_operator_tt) {
+                    int depth = 0;
+                    for (; i < close; ++i) {
+                        if (stream[i].tt == less_than_operator_tt) ++depth;
+                        else if (stream[i].tt == greater_than_operator_tt && --depth == 0) { ++i; break; }
+                        else if (stream[i].tt == bitwise_rshift_tt && (depth -= 2) <= 0) { ++i; break; }
+                    }
+                }
+            };
+            skip_type_args();
+            while (i + 1 < close && stream[i].tt == scope_resolution_tt && stream[i + 1].tt == identifier_tt) {
+                parts.push_back(stream[i + 1].lexeme);
+                i += 2;
+                skip_type_args();
+            }
+            a.variant = parts.back();
+            for (std::size_t p = 0; p + 1 < parts.size(); ++p) {
+                a.path += (p ? "::" : "") + parts[p];
+            }
+            // Variant@ name: the binding is the union's own payload, not a copy
+            if (i + 1 < close && stream[i].tt == reference_operator_tt && stream[i + 1].tt == identifier_tt) {
+                a.by_ref = true;
+                ++i;
+            }
+            if (i < close && stream[i].tt == identifier_tt) {
+                a.binder = stream[i].lexeme;
+                ++i;
+            }
+            if (i >= close || stream[i].tt != left_curly_bracket_tt) {
+                throw parsing_error("{ for the arm's body", stream[i], i, std::source_location::current().function_name());
+            }
+            a.body_open = i;
+            a.body_close = closing_brace(stream, i);
+            i = a.body_close + 1;
+            arms.push_back(a);
+        }
+        if (arms.empty()) {
+            throw parsing_error("a variant", at, start, std::source_location::current().function_name()).with_message("a match needs at least one variant arm");
+        }
+
+        // which enum: a qualified arm names it; a bare one is looked up by variant
+        const tagged_enum* e = nullptr;
+        for (const auto& a : arms) {
+            const tagged_enum* this_one = nullptr;
+            if (!a.path.empty()) {
+                this_one = resolve_tagged_enum(a.path);
+                if (!this_one) {
+                    throw parsing_error("a tagged union", a.at, start, std::source_location::current().function_name()).with_message("`" + a.path + "` is not a tagged union");
+                }
+            }
+            else {
+                std::vector<const tagged_enum*> owners;
+                for (const auto& [q, te] : tagged_enums) {
+                    for (const auto& v : te.variants) {
+                        if (v.name == a.variant) owners.push_back(&te);
+                    }
+                }
+                if (owners.size() > 1 && e) {
+                    for (auto* o : owners) {
+                        if (o == e) this_one = e;
+                    }
+                }
+                if (!this_one) {
+                    if (owners.empty()) {
+                        throw parsing_error("a variant", a.at, start, std::source_location::current().function_name()).with_message("no tagged union has a variant `" + a.variant + "`");
+                    }
+                    if (owners.size() > 1) {
+                        std::string names;
+                        for (auto* o : owners) names += (names.empty() ? "" : " and ") + o->qualified;
+                        throw parsing_error("a variant", a.at, start, std::source_location::current().function_name())
+                            .with_message("`" + a.variant + "` belongs to " + names + "; write it as Enum::" + a.variant);
+                    }
+                    this_one = owners.front();
+                }
+            }
+            if (e && this_one != e) {
+                throw parsing_error("a variant of " + e->qualified, a.at, start, std::source_location::current().function_name())
+                    .with_message("`" + a.variant + "` is not a variant of " + e->qualified);
+            }
+            e = this_one;
+        }
+
+        std::vector<bool> seen(e->variants.size(), false);
+        std::vector<std::size_t> tags;
+        for (const auto& a : arms) {
+            std::size_t k = 0;
+            while (k < e->variants.size() && e->variants[k].name != a.variant) ++k;
+            if (k == e->variants.size()) {
+                throw parsing_error("a variant of " + e->qualified, a.at, start, std::source_location::current().function_name())
+                    .with_message("`" + a.variant + "` is not a variant of " + e->qualified);
+            }
+            if (seen[k]) {
+                throw parsing_error("a new variant", a.at, start, std::source_location::current().function_name()).with_message("`" + a.variant + "` is matched twice");
+            }
+            if (!a.binder.empty() && !e->variants[k].has_payload) {
+                throw parsing_error("{", a.at, start, std::source_location::current().function_name())
+                    .with_message("`" + a.variant + "` carries no data, so it can't be bound to `" + a.binder + "`");
+            }
+            seen[k] = true;
+            tags.push_back(k);
+        }
+        if (!else_open) {
+            std::string missing;
+            for (std::size_t k = 0; k < seen.size(); ++k) {
+                if (!seen[k]) missing += (missing.empty() ? "" : ", ") + e->variants[k].name;
+            }
+            if (!missing.empty()) {
+                throw parsing_error("an arm for every variant", at, start, std::source_location::current().function_name())
+                    .with_message("this match on " + e->qualified + " doesn't handle " + missing + " (add arms, or an else)");
+            }
+        }
+
+        // the subject: used directly when it is a name or a field, else evaluated once
+        bool simple = stream[start + 1].tt == identifier_tt;
+        for (std::size_t i = start + 1; i < open && simple; ++i) {
+            const auto tt = stream[i].tt;
+            simple = tt == identifier_tt || tt == period_tt;
+        }
+        for (const auto& a : arms) {
+            if (a.by_ref && !simple) {
+                throw parsing_error("a variable, field or pointer to match on", a.at, start, std::source_location::current().function_name())
+                    .with_message("`" + a.variant + "@ " + a.binder + "` changes the value it matches, so match on a variable, field or pointer, not an expression");
+            }
+        }
+        std::vector<token_t> out;
+        std::vector<token_t> subject(stream.begin() + start + 1, stream.begin() + open);
+        if (!simple) {
+            const std::string temp = "__match_" + std::to_string(match_counter++);
+            auto decl = lex_snippet("__var " + temp + " =", at);
+            out.insert(out.end(), decl.begin(), decl.end());
+            out.insert(out.end(), subject.begin(), subject.end());
+            out.push_back(token_t(at.line, at.column, ";", semicolon_tt));
+            subject = lex_snippet(temp, at);
+        }
+        for (std::size_t n = 0; n < arms.size(); ++n) {
+            const auto& a = arms[n];
+            auto head = lex_snippet(n == 0 ? "if" : "else if", a.at);
+            out.insert(out.end(), head.begin(), head.end());
+            out.insert(out.end(), subject.begin(), subject.end());
+            auto test = lex_snippet(". __tag == " + std::to_string(e->variants[tags[n]].value) + " {", a.at);
+            out.insert(out.end(), test.begin(), test.end());
+            if (!a.binder.empty() && !a.by_ref) {
+                auto bind = lex_snippet((e->generic ? std::string("__var") : e->qualified + "__" + a.variant) + " " + a.binder + " =", a.at);
+                out.insert(out.end(), bind.begin(), bind.end());
+                out.insert(out.end(), subject.begin(), subject.end());
+                auto field = lex_snippet(". " + a.variant + " ;", a.at);
+                out.insert(out.end(), field.begin(), field.end());
+            }
+            if (a.by_ref) {
+                // every use of the binding becomes subject.Variant
+                for (std::size_t t = a.body_open + 1; t <= a.body_close; ++t) {
+                    const auto& tok = stream[t];
+                    const bool member = t > 0 && (stream[t - 1].tt == period_tt || stream[t - 1].tt == scope_resolution_tt);
+                    if (tok.tt == identifier_tt && tok.lexeme == a.binder && !member) {
+                        for (auto s : subject) {
+                            s.line = tok.line;
+                            s.column = tok.column;
+                            out.push_back(s);
+                        }
+                        out.push_back(token_t(tok.line, tok.column, ".", period_tt));
+                        out.push_back(token_t(tok.line, tok.column, a.variant, identifier_tt));
+                    }
+                    else {
+                        out.push_back(tok);
+                    }
+                }
+            }
+            else {
+                out.insert(out.end(), stream.begin() + a.body_open + 1, stream.begin() + a.body_close + 1);
+            }
+        }
+        if (else_open) {
+            auto els = lex_snippet("else", stream[else_open]);
+            out.insert(out.end(), els.begin(), els.end());
+            out.insert(out.end(), stream.begin() + else_open, stream.begin() + else_close + 1);
+        }
+
+        stream.erase(stream.begin() + start, stream.begin() + close + 1);
+        stream.insert(stream.begin() + start, out.begin(), out.end());
+        brace_balance = count_braces(stream);
+    }
+
+    // `Shape::Empty` for a variant without data means `Shape::Empty()`
+    std::vector<token_t> parser::add_unit_variant_calls(std::vector<token_t> expr) const {
+        if (tagged_enums.empty()) {
+            return expr;
+        }
+        for (std::size_t i = 0; i + 2 < expr.size(); ++i) {
+            if (expr[i].tt != identifier_tt || (i > 0 && expr[i - 1].tt == scope_resolution_tt)) {
+                continue;
+            }
+            std::size_t j = i;
+            std::string path = expr[i].lexeme;
+            auto skip_args = [&]() {
+                // Option<i64>::None: step over the type arguments
+                if (j + 1 < expr.size() && expr[j + 1].tt == less_than_operator_tt) {
+                    int depth = 0;
+                    std::size_t k = j + 1;
+                    for (; k < expr.size(); ++k) {
+                        if (expr[k].tt == less_than_operator_tt) ++depth;
+                        else if (expr[k].tt == greater_than_operator_tt && --depth == 0) break;
+                        else if (expr[k].tt == bitwise_rshift_tt && (depth -= 2) <= 0) break;
+                        else if (expr[k].tt == semicolon_tt || expr[k].tt == left_paren_tt) return;
+                    }
+                    if (k < expr.size() && k + 1 < expr.size() && expr[k + 1].tt == scope_resolution_tt) {
+                        j = k;
+                    }
+                }
+            };
+            skip_args();
+            while (j + 2 < expr.size() && expr[j + 1].tt == scope_resolution_tt && expr[j + 2].tt == identifier_tt) {
+                j += 2;
+                if (j + 1 < expr.size() && (expr[j + 1].tt == scope_resolution_tt || expr[j + 1].tt == less_than_operator_tt)) {
+                    path += "::" + expr[j].lexeme;
+                }
+                skip_args();
+            }
+            if (j == i || (j + 1 < expr.size() && expr[j + 1].tt == left_paren_tt)) {
+                continue;
+            }
+            if (const tagged_enum* e = resolve_tagged_enum(path)) {
+                for (const auto& v : e->variants) {
+                    if (v.name == expr[j].lexeme && !v.has_payload) {
+                        expr.insert(expr.begin() + j + 1, token_t(expr[j].line, expr[j].column, "(", left_paren_tt));
+                        expr.insert(expr.begin() + j + 2, token_t(expr[j].line, expr[j].column, ")", right_paren_tt));
+                        break;
+                    }
+                }
+            }
+            i = j;
+        }
+        return expr;
     }
 
     std::unique_ptr<cst_struct> parser::parse_error_decl() {
@@ -2140,15 +3313,24 @@ namespace occult {
         node->origin = source_file_path + ":" + std::to_string(tok.line);
         consume(); // defer
 
-        if (match(peek(), left_curly_bracket_tt)) {
-            node->add_child(parse_block());
+        if (!match(peek(), left_curly_bracket_tt)) {
+            // `defer stmt;` is `defer { stmt; }`: braces around the statement,
+            // so it is parsed (and rewritten) like any statement in a block
+            int depth = 0;
+            std::size_t end = pos;
+            for (; end < stream.size(); ++end) {
+                const auto tt = stream[end].tt;
+                if (tt == left_paren_tt || tt == left_bracket_tt || tt == left_curly_bracket_tt) ++depth;
+                else if (tt == right_paren_tt || tt == right_bracket_tt || tt == right_curly_bracket_tt) --depth;
+                else if ((tt == semicolon_tt && depth == 0) || tt == end_of_file_tt) break;
+            }
+            if (end >= stream.size() || stream[end].tt != semicolon_tt) {
+                throw parsing_error("; after the deferred statement", stream[std::min(end, stream.size() - 1)], end, std::source_location::current().function_name());
+            }
+            stream.insert(stream.begin() + end + 1, token_t(stream[end].line, stream[end].column, "}", right_curly_bracket_tt));
+            stream.insert(stream.begin() + pos, token_t(tok.line, tok.column, "{", left_curly_bracket_tt));
         }
-        else {
-            // one statement; wrap it in a block so lowering has a single shape
-            auto block = cst::new_node<cst_block>();
-            block->add_child(parse_keyword(true));
-            node->add_child(std::move(block));
-        }
+        node->add_child(parse_block());
         return node;
     }
 
@@ -2170,13 +3352,21 @@ namespace occult {
             if (!match(peek(), identifier_tt)) {
                 throw parsing_error("name or type for the caught error", peek(), pos, std::source_location::current().function_name());
             }
-            // catch TypeName e { ... }  OR  catch e { ... }
-            if (peek(1).tt == identifier_tt) {
+            // catch TypeName e { ... }  OR  catch mod::TypeName e { ... }  OR  catch e { ... }
+            if (peek(1).tt == identifier_tt || peek(1).tt == scope_resolution_tt) {
                 if (saw_untyped) {
                     throw parsing_error("a catch after the untyped `catch e` is unreachable", peek(), pos, std::source_location::current().function_name());
                 }
-                clause->library = peek().lexeme;   // reuse library to carry the type name
+                std::string type_name = peek().lexeme;
                 consume();
+                while (match(peek(), scope_resolution_tt) && match(peek(1), identifier_tt)) {
+                    type_name += "::" + peek(1).lexeme;
+                    consume(2);
+                }
+                if (!match(peek(), identifier_tt)) {
+                    throw parsing_error("a name for the caught error", peek(), pos, std::source_location::current().function_name());
+                }
+                clause->library = type_name;   // reuse library to carry the type name
                 clause->content = peek().lexeme;
                 consume();
             }
@@ -2235,7 +3425,6 @@ namespace occult {
                         throw parsing_error("= after field name", peek(), pos, std::source_location::current().function_name());
                     }
                     consume();
-                    // parse expression until , or }
                     const auto start = pos;
                     int depth = 0;
                     while (pos < stream.size()) {
@@ -2398,6 +3587,26 @@ namespace occult {
         }
     }
 
+    // a struct declared in the module is `mod::T` everywhere, so the types its
+    // functions and fields spell as plain `T` get the same name
+    static void prefix_module_types(cst* node, const std::string& prefix, const std::unordered_set<std::string>& struct_names) {
+        if (!node)
+            return;
+        if (node->get_type() == cst_type::structure && struct_names.count(node->content)) {
+            node->content = prefix + node->content;
+        }
+        // `error T {...}` and `catch T e` name an error type the module declared
+        if (node->get_type() == cst_type::errorstmt && struct_names.count(node->content)) {
+            node->content = prefix + node->content;
+        }
+        if (node->get_type() == cst_type::catchclause && struct_names.count(node->library)) {
+            node->library = prefix + node->library;
+        }
+        for (auto& child : node->get_children()) {
+            prefix_module_types(child.get(), prefix, struct_names);
+        }
+    }
+
     std::unique_ptr<cst> parser::parse_module() {
         consume(); // consume 'module'
 
@@ -2436,6 +3645,7 @@ namespace occult {
 
         module_prefix_stack.push_back(module_name);
         std::string prefix = current_module_prefix();
+        std::unordered_set<std::string> module_struct_names; // declared here, renamed to prefix + name
 
         auto container = cst::new_node<cst_root>();
 
@@ -2480,6 +3690,7 @@ namespace occult {
                         if (first_child->get_type() == cst_type::identifier) {
                             std::string old_name = first_child->content;
                             std::string new_name = prefix + old_name;
+                            module_struct_names.insert(old_name);
                             node->content = new_name;
                             first_child->content = new_name;
                             if (custom_type_map.contains(old_name)) {
@@ -2553,6 +3764,13 @@ namespace occult {
             for (auto& child : container->get_children()) {
                 if (child->get_type() == cst_type::function) {
                     prefix_module_references(child.get(), prefix, module_func_names);
+                }
+            }
+        }
+        if (!module_struct_names.empty()) {
+            for (auto& child : container->get_children()) {
+                if (child->get_type() == cst_type::function || child->get_type() == cst_type::structure) {
+                    prefix_module_types(child.get(), prefix, module_struct_names);
                 }
             }
         }
@@ -2635,6 +3853,10 @@ namespace occult {
             if (!std::filesystem::exists(module_file)) {
                 return nullptr;
             }
+            if (!first_time_parsed(module_file.string())) {
+                return cst::new_node<cst_root>(); // already in the program
+            }
+            source_files.push_back(module_file.lexically_normal().string());
 
             std::ifstream file(module_file);
             if (!file.is_open()) {
@@ -2651,6 +3873,7 @@ namespace occult {
             parser p(included_stream, module_file.string());
             p.import_generic_templates(generic_struct_templates, generic_func_templates, instantiated_generics, custom_type_map, enum_definitions);
             auto included_cst = p.parse();
+            note_included_errors(p);
 
             import_generic_templates(p.get_generic_struct_templates(), p.get_generic_func_templates(), p.get_instantiated_generics(), p.get_custom_type_map(), p.get_enum_definitions());
 
@@ -2681,6 +3904,18 @@ namespace occult {
                 if (!loaded_cst) {
                     loaded_cst = try_load_module_file(source_dir / ".." / "lib");
                 }
+            }
+        }
+
+        for (std::size_t d = 0; !loaded_cst && d < include_dirs.size(); ++d) {
+            loaded_cst = try_load_module_file(from_source.empty() ? std::filesystem::path(include_dirs[d]) : std::filesystem::path(include_dirs[d]) / from_source);
+        }
+
+        if (!loaded_cst && !from_source.empty() && !compiler_dir.empty()) {
+            // beside occultc: build/occultc, build/Release/occultc.exe, or installed
+            std::filesystem::path dir = compiler_dir;
+            for (int up = 0; up < 3 && !loaded_cst; ++up, dir = dir.parent_path()) {
+                loaded_cst = try_load_module_file(dir / from_source);
             }
         }
 
@@ -2946,9 +4181,8 @@ namespace occult {
         return asm_node;
     }
 
-    // `lhs;` or `lhs = rhs;` ending at the `;` `semi` tokens ahead, where lhs is a
-    // call (if `calls`) or an access chain that takes the assignment. Returns null
-    // otherwise, with pos on the `;`.
+    // `lhs;` or `lhs = rhs;` ending `semi` tokens ahead; null if lhs is neither a
+    // call (when `calls`) nor an access chain
     std::unique_ptr<cst> parser::parse_access_statement(std::ptrdiff_t semi, bool calls) {
         const std::vector<token_t> sub_stream = {stream.begin() + pos, stream.begin() + pos + semi + 1};
         std::ptrdiff_t assign_pos = -1;
@@ -3014,6 +4248,43 @@ namespace occult {
         if (nested_function) { // a new top-level item: reset the brace diagnostics
             brace_suspect = 0;
             unclosed_reported = false;
+        }
+
+        if (match(peek(), enum_keyword_tt)) {
+            reject_enum_payloads();
+        }
+        if (match(peek(), union_keyword_tt) && peek(1).tt == left_paren_tt) {
+            rewrite_tagged_union();
+            return parse_keyword(nested_function);
+        }
+        if (match(peek(), generic_keyword_tt) && peek(1).tt == less_than_operator_tt) {
+            // generic<...> union(...): find the union after the parameter list
+            std::size_t k = pos + 2;
+            int depth = 1;
+            for (; k < stream.size() && depth > 0; ++k) {
+                if (stream[k].tt == less_than_operator_tt) ++depth;
+                else if (stream[k].tt == greater_than_operator_tt) --depth;
+                else if (stream[k].tt == bitwise_rshift_tt) depth -= 2;
+            }
+            if (k + 1 < stream.size() && stream[k].tt == union_keyword_tt && stream[k + 1].tt == left_paren_tt) {
+                const std::size_t header = pos;
+                pos = k;
+                rewrite_tagged_union(header);
+                return parse_keyword(nested_function);
+            }
+        }
+        if (!nested_function && match(peek(), identifier_tt) && peek().lexeme == "__var" && peek(1).tt == identifier_tt && peek(2).tt == assignment_tt) {
+            return parse_inferred_decl();
+        }
+        if (!nested_function && at_match_statement()) {
+            rewrite_match();
+            return parse_keyword(nested_function);
+        }
+        if (!nested_function && rewrite_struct_literals()) {
+            return parse_keyword(nested_function);
+        }
+        if (!nested_function && match(peek(), for_keyword_tt) && rewrite_for_in()) {
+            return parse_keyword(nested_function);
         }
 
         if (match(peek(), asm_keyword_tt) || match(peek(), shellcode_denoter_tt)) {
@@ -3251,16 +4522,28 @@ namespace occult {
 
                 std::filesystem::path include_path = string_token.lexeme;
                 if (!include_path.is_absolute() && !source_file_path.empty()) {
-
                     std::filesystem::path source_dir = std::filesystem::path(source_file_path).parent_path();
-
                     include_path = (source_dir / include_path).lexically_normal();
+                }
+                if (!std::filesystem::exists(include_path) && !std::filesystem::path(string_token.lexeme).is_absolute()) {
+                    for (const auto& dir : include_dirs) {
+                        const auto candidate = (std::filesystem::path(dir) / string_token.lexeme).lexically_normal();
+                        if (std::filesystem::exists(candidate)) {
+                            include_path = candidate;
+                            break;
+                        }
+                    }
                 }
 
                 std::ifstream file(include_path);
                 if (!file.is_open()) {
                     throw parsing_error("existing include file", string_token, pos, std::source_location::current().function_name());
                 }
+
+                if (!first_time_parsed(include_path.string())) {
+                    return cst::new_node<cst_root>(); // already in the program
+                }
+                source_files.push_back(include_path.string());
 
                 std::stringstream buffer;
                 buffer << file.rdbuf();
@@ -3272,6 +4555,7 @@ namespace occult {
                 parser p(included_stream, include_path.string());
                 p.import_generic_templates(generic_struct_templates, generic_func_templates, instantiated_generics, custom_type_map, enum_definitions);
                 auto included_cst = p.parse();
+                note_included_errors(p);
 
                 import_generic_templates(p.get_generic_struct_templates(), p.get_generic_func_templates(), p.get_instantiated_generics(), p.get_custom_type_map(), p.get_enum_definitions());
 
@@ -3338,6 +4622,7 @@ namespace occult {
         if (match(peek(), boolean_keyword_tt)) {
             return parse_integer_type<cst_bool>();
         }
+        merge_qualified_type();
         if (match(peek(), identifier_tt) && pos + 2 < stream.size() && match(peek(1), scope_resolution_tt) && match(peek(2), identifier_tt)) {
             std::string mod_name = peek().lexeme;
             std::string qualified = mod_name + "::" + peek(2).lexeme;
@@ -3594,7 +4879,6 @@ namespace occult {
             auto deref_expr = cst::new_node<cst_generic_expr>();
 
             if (match(peek(), left_paren_tt)) {
-                // find matching paren with depth tracking
                 int depth = 0;
                 std::size_t paren_pos = 0;
                 for (std::size_t i = pos; i < stream.size(); i++) {
@@ -3633,9 +4917,8 @@ namespace occult {
                 throw parsing_error("identifier or (", peek(), pos, std::source_location::current().function_name());
             }
 
-            // Handle $p.x or $p.x.y (dereference + member access)
             if (match(peek(), period_tt)) {
-                // Handle $var.member[.member...] [= value]; (dereference + member access)
+                // $var.member[.member...] [= value];
                 auto member_access_node = cst::new_node<cst_memberaccess>();
 
                 auto base_ident = cst::new_node<cst_identifier>();
@@ -3643,7 +4926,6 @@ namespace occult {
                 base_ident->num_pointers = deref_count; // store deref count for codegen
                 member_access_node->add_child(std::move(base_ident));
 
-                // Parse member chain: .x, .y, .z, etc.
                 while (match(peek(), period_tt)) {
                     consume(); // consume '.'
                     if (match(peek(), identifier_tt)) {
@@ -3654,7 +4936,6 @@ namespace occult {
                     }
                 }
 
-                // Check for assignment
                 if (match(peek(), assignment_tt)) {
                     auto assignment = parse_assignment();
 
@@ -3673,7 +4954,6 @@ namespace occult {
                     throw parsing_error(";", peek(), pos, std::source_location::current().function_name());
                 }
 
-                // Mark the member access as a dereference operation
                 member_access_node->num_pointers = deref_count;
                 return member_access_node;
             }
@@ -3902,9 +5182,8 @@ namespace occult {
         if (match(peek(), import_keyword_tt)) {
             return parse_import();
         }
-        if (match(peek(), identifier_tt) && peek(1).tt == less_than_operator_tt) { // potential generic fn call at
-                                                                                   // statement level
-            // Scan ahead to check for pattern: identifier < type_args > (
+        if (match(peek(), identifier_tt) && peek(1).tt == less_than_operator_tt) {
+            // maybe a generic call as a statement: `name<type_args>(`
             std::size_t scan = pos + 2; // skip identifier and '<'
             bool found_generic_call = false;
             while (scan < stream.size() && stream[scan].tt != semicolon_tt && stream[scan].tt != end_of_file_tt) {
@@ -4019,6 +5298,14 @@ namespace occult {
                     }
                     s++;
                 }
+            }
+            else if (peek(3).tt == period_tt) {
+                // a method on a field: a.b.c.m(...)
+                std::size_t s = pos + 2;
+                while (s + 2 < stream.size() && stream[s].tt == identifier_tt && stream[s + 1].tt == period_tt) {
+                    s += 2;
+                }
+                is_method_call_stmt = s + 1 < stream.size() && stream[s].tt == identifier_tt && stream[s + 1].tt == left_paren_tt;
             }
         }
         if (is_method_call_stmt) {
@@ -4242,7 +5529,6 @@ namespace occult {
             return false;
         }
 
-        // consume identifier < type_args > and build struct node
         std::string template_name = peek().lexeme;
         consume(); // consume template name
         consume(); // <
@@ -4278,9 +5564,7 @@ namespace occult {
         return nullptr;
     }
 
-    // skip a statement that failed to parse: through its `;`, or through the `{...}`
-    // it opened (plus any else/elseif chain), stopping before a `}` that closes the
-    // enclosing block
+    // skip a statement that failed to parse, through its `;` or its `{...}` chain
     void parser::skip_statement(std::uintptr_t start) {
         pos = start;
         int depth = 0;
@@ -4650,6 +5934,40 @@ namespace occult {
             }
 
             return s;
+        }
+
+        // `if is_win64 {`, `if is_linux64 == true {`: the other platform's
+        // branch is dropped before parsing, so it may call what only exists there
+        std::vector<token_t> fold_platform_ifs(const std::vector<token_t>& in) {
+            std::vector<token_t> out;
+            out.reserve(in.size());
+            bool any = false;
+            for (std::size_t i = 0; i < in.size(); i++) {
+                const bool platform = i + 1 < in.size() && (in[i].tt == if_keyword_tt || in[i].tt == elseif_keyword_tt) && (in[i + 1].tt == is_win64 || in[i + 1].tt == is_linux64);
+                if (!platform) {
+                    out.push_back(in[i]);
+                    continue;
+                }
+                std::size_t k = i + 2;
+                if (k + 1 < in.size() && in[k].tt == equals_operator_tt && in[k + 1].tt == true_keyword_tt) {
+                    k += 2;
+                }
+                if (k >= in.size() || in[k].tt != left_curly_bracket_tt) {
+                    out.push_back(in[i]);
+                    continue;
+                }
+                const bool taken = (in[i + 1].tt == is_win64) == target_win64;
+                const auto& at = in[i + 1];
+                out.push_back(in[i]);
+                out.emplace_back(at.line, at.column, "(", left_paren_tt);
+                out.emplace_back(at.line, at.column, taken ? "1" : "0", number_literal_tt);
+                out.emplace_back(at.line, at.column, "==", equals_operator_tt);
+                out.emplace_back(at.line, at.column, "1", number_literal_tt);
+                out.emplace_back(at.line, at.column, ")", right_paren_tt);
+                i = k - 1;
+                any = true;
+            }
+            return any ? fold_comptime_ifs(out) : out;
         }
 
         // ---- compile-time conditions ---------------------------------------
@@ -5765,6 +7083,7 @@ namespace occult {
     }
 
     std::unique_ptr<cst_root> parser::parse() {
+        stream = fold_platform_ifs(stream);
         brace_balance = count_braces(stream);
         while (!match(peek(), end_of_file_tt)) {
             try {
