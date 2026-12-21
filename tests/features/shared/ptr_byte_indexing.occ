@@ -1,12 +1,6 @@
 // EXIT: 70
-// `p[i]` on a scalar pointer variable walks real byte strides. the
-// pre-patch code treated the pointer name as if it were a frame-local
-// array, so it indexed from the pointer's own stack slot (where the
-// 8-byte pointer value lives) rather than through the pointer, which
-// gave garbage for every index > 0 regardless of pointee width. the
-// composite walker now does the index * sizeof(pointee) + addr
-// arithmetic, with op_pointee setting the load/store width, so an
-// `i8*` really walks bytes.
+// `p[i]` on a pointer indexes in steps of the pointee's size, so an `i8*`
+// walks bytes.
 struct Buf {
     i32 n;
     array[8] i8 bytes;

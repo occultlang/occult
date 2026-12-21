@@ -1,16 +1,14 @@
-// -c: an object file, linked against the real libc.
-//
-// Nothing here is in the file the compiler writes -- puts, printf,
-// strlen and the allocator all arrive from ld.
+// -c: an object file linked against libc. puts, printf, strlen and the
+// allocator all come from the linker.
 
-extern fn puts(i64 s) i32;
+extern fn puts(string s) i32;
 extern fn printf(i64 fmt, ...) i32;
 extern fn strlen(i64 s) i64;
 extern fn malloc(i64 n) i64;
 extern fn free(i64 p) i64;
 
 fn main() i64 {
-    i64 name = "occult";
+    string name = "occult";
 
     if strlen(name) != 6 {
         puts("strlen disagrees");
@@ -37,8 +35,7 @@ fn main() i64 {
 
     free(p);
 
-    // varargs, which is the part of the convention a fixed-arity
-    // declaration never exercises: al has to carry the vector count.
+    // varargs: al must hold the number of vector registers used.
     printf("%s %ld %s\n", name, strlen(name), "ok");
 
     puts("PASS");

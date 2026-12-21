@@ -1,8 +1,5 @@
 // EXIT: 9
-// `s.arr[i]` -- a subscript applied to a struct field that is itself an
-// array. Both read and write go through the parser's composite-chain
-// path and the ir_gen's generate_lvalue_addr, which walks the whole
-// chain producing a single leaf address.
+// `s.arr[i]`: indexing an array that is a struct field, for reads and writes.
 struct Buf {
     i32 n;
     array[4] i8 bytes;

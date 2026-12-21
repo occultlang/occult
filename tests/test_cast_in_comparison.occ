@@ -1,12 +1,8 @@
 // EXIT: 0
 include "../std/stdio.occ"
 
-// A comparison used as a *value* went down a walk of its own, and that
-// walk had arms for four kinds of child and a fallthrough that only
-// dispatches operators. A cast, a string, a dereference, a reference or
-// a `sizeof` in either operand emitted nothing at all, and the
-// comparison then popped an operand that was never pushed:
-// `p + (i64(x) > 64)` was enough.
+// Casts, strings, dereferences, references and `sizeof` as operands of a
+// comparison used as a value, as in `p + (i64(x) > 64)`.
 fn main() {
   i64 p = 7;
   i64 x = 65;

@@ -100,3 +100,5 @@ fn main() {
     if fails == 0 { std::print_string("PASS\n"); }
     return fails;
 }
+
+// PLATFORM: linux (makes Linux system calls directly)

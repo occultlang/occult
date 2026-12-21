@@ -1,5 +1,5 @@
-/* The C half of struct_by_value.occ. Compiled by cc, so the convention
-   under test is whatever cc implements, not whatever we think it is. */
+/* The C half of struct_by_value.occ, compiled by cc so the calling
+   convention is the one cc implements. */
 #include <stdint.h>
 
 struct TwoInt    { int64_t a; int64_t b; };          /* INTEGER, INTEGER */

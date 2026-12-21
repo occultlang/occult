@@ -28,7 +28,7 @@ extern fn c_calls_occult() i64;
 
 global i64 failures = 0;
 
-fn want(i64 got, i64 expect, i64 what) i64 {
+fn want(i64 got, i64 expect, string what) i64 {
     if got != expect {
         printf("%s: got %ld, wanted %ld\n", what, got, expect);
         failures = failures + 1;
@@ -46,7 +46,7 @@ fn occ_make_big(i64 seed) Big {
     return b;
 }
 
-// and Occult calling itself, which has to keep agreeing with itself
+// and Occult calling Occult
 fn occ_roundtrip(i64 seed) i64 {
     TwoInt t = occ_make_two_int(seed, seed + 1);
     Big b = occ_make_big(seed);
@@ -85,7 +85,7 @@ fn main() i64 {
     // C calling back into Occult, both ways
     want(c_calls_occult(), 1, "C passing and receiving Occult's structs");
 
-    // and Occult agreeing with itself
+    // and Occult calling Occult
     want(occ_roundtrip(10), 21 + 46, "Occult to Occult");
 
     if failures != 0 {

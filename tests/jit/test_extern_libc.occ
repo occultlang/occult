@@ -1,12 +1,12 @@
-// Calling libc from the JIT: an `extern fn` has no address of its own, and
-// libc is too far from the code buffer for a call site's rel32 anyway, so
-// the compiler asks the loader and writes a PLT-style stub. Prints PASS.
-// -o has to refuse the same file: a blob has no loader to ask.
+// Calling libc from the JIT through an `extern fn`. libc is too far from the
+// code buffer for a rel32 call, so the compiler gets the address from the
+// loader and calls through a stub. Prints PASS. -o must reject this file,
+// since there is no loader to ask.
 
 extern fn printf(i64 fmt, ...) i32;
-extern fn strlen(i64 s) i64;
-extern fn memcmp(i64 a, i64 b, i64 n) i32;
-extern fn atoi(i64 s) i32;
+extern fn strlen(string s) i64;
+extern fn memcmp(string a, string b, i64 n) i32;
+extern fn atoi(string s) i32;
 
 fn main() i64 {
     i64 bad = 0;
@@ -16,10 +16,9 @@ fn main() i64 {
     if memcmp("abc", "abd", 3) == 0 { bad += 1; printf("memcmp, differing\n"); }
     if atoi("4321") != 4321         { bad += 1; printf("atoi\n"); }
 
-    // al carries the vector-register count a variadic callee reads, so
-    // a stub that clobbered it would break this line and nothing else.
-    // That is why the thunk jumps through memory rather than loading
-    // the address into a register first.
+    // al holds the vector-register count for a variadic call, so the stub must
+    // not change it: it jumps through memory instead of loading the address into
+    // a register.
     printf("%s %d %.2f\n", "variadic:", 7, 0.25);
 
     if bad == 0 { printf("PASS\n"); }

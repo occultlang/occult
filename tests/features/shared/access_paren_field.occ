@@ -1,9 +1,6 @@
 // EXIT: 42
-// `(expr).field` -- a member access on a parenthesised primary. The
-// parser detects a '(' whose matching ')' is followed by '.' or '[',
-// parses the inner tokens as their own expression, takes the single
-// value they produce, and extends it with the chain. `(fn()).field`
-// goes through the same hidden-slot machinery as `fn().field`.
+// `(expr).field`: member access on a parenthesised expression, including
+// `(fn()).field`.
 struct P {
     i32 x;
     i32 y;

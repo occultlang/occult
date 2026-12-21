@@ -5,13 +5,13 @@
 // Prints PASS.
 
 extern fn printf(i64 fmt, ...) i32;
-extern fn strlen(i64 s) i64;
+extern fn strlen(string s) i64;
 
 module c {
-    extern fn strlen(i64 s) i64;
+    extern fn strlen(string s) i64;
     extern fn abs(i32 x) i32;
 
-    fn twice(i64 s) i64 {
+    fn twice(string s) i64 {
         return strlen(s) * 2;
     }
 }

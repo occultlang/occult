@@ -1,10 +1,6 @@
 // EXIT: 10
-// Block-scoped defer: a `defer` runs at the end of its enclosing
-// block, not at the end of the enclosing function. Pre-patch, the
-// defer behaviour was Go-style function-scoped -- a defer inside a
-// loop fired once at function exit. Now the defer fires once per
-// iteration on fall-through, once more on `continue`, and once more
-// on `break` before each of those jumps leaves the scope.
+// A `defer` runs at the end of its enclosing block: once per loop iteration,
+// including iterations left by `continue` or `break`.
 i64 defer_hits = 0;
 i64 iters      = 0;
 

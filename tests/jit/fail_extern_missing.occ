@@ -1,8 +1,7 @@
 // EXPECT-FAIL
-// The loader can only find what is in the process. A name nothing
-// defines is still an error rather than a call to zero.
+// An extern fn that nothing in the process defines is an error.
 
-extern fn occult_no_such_symbol_anywhere(i64 s) i32;
+extern fn occult_no_such_symbol_anywhere(string s) i32;
 
 fn main() i64 {
     occult_no_such_symbol_anywhere("");

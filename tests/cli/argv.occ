@@ -1,12 +1,10 @@
-// `fn main(i64 argc, i64 argv)` in both the modes that have a command
-// line. The harness runs this as `one two three`, under -o and under the
-// JIT with `--`, and both have to agree about all four.
+// `fn main(i64 argc, i64 argv)`. The harness runs this with the arguments
+// `one two three`, under -o and under the JIT (after `--`), and both must see
+// the same four arguments.
 
 include "../../std/stdio.occ"
 
-// argv holds C strings, not Occult ones: an Occult `string` keeps its
-// length in the eight bytes before the pointer and these have no such
-// thing, so they are walked a byte at a time.
+// argv holds C strings, which have no length prefix, so they are read byte by byte.
 fn same(i64 p, string want) i64 {
     i64 i = 0;
 

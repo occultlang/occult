@@ -1,5 +1,5 @@
 // Assembles each line of a file (or one line per argv) with Occult's assembler and prints hex.
-// usage: asm_dump <file>   -- one instruction per line; prints "<hex>" or "ERR: msg" per line
+// usage: asm_dump <file>   (one instruction per line; prints "<hex>" or "ERR: msg" per line)
 #include <fstream>
 #include <iostream>
 #include <sstream>

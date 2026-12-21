@@ -5,13 +5,10 @@ fn slot() asm(x86_64) i64 {
   dq 1234
 }
 
-// `[rip + function + n]` with an immediate after it. The displacement is
-// not the last field of the instruction then, and measuring from four
-// bytes past it put the operand four bytes early -- so the assembler
-// used to refuse the shape rather than get it wrong.
+// `[rip + function + n]` followed by an immediate. The displacement is not the
+// last field of the instruction, so it is measured from the end of the immediate.
 //
-// Reading rather than writing, because the JIT maps the blob read-only
-// and executable; only the linker's own output is writable.
+// The test reads rather than writes, because the JIT maps the code read-only.
 fn is_1234() asm(x86_64) i64 {
   xor eax, eax
   cmp qword [rip + slot + 1], 1234

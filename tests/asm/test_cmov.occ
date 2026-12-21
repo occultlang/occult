@@ -1,8 +1,7 @@
 include "../../std/stdio.occ"
 
-// A conditional move. Genesis writes it branchlessly, because Occult has
-// no ternary and a `cmov` is branchless in the original too; this is the
-// evidence that the masks come out the right way round.
+// A branchless conditional move built from masks; checks that the masks select
+// the right value.
 fn pick_max(i64 a, i64 b) asm(x86_64) i64 {
   mov rax, rdi
   cmp rdi, rsi

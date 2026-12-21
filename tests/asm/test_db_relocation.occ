@@ -5,12 +5,9 @@ fn table() asm(x86_64) i64 {
   db 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88
 }
 
-// `movhps` reads eight bytes into the high half of an xmm register. It
-// is rip-relative here, and it is an instruction a decompiler may not
-// be able to spell -- so it gets written back as its own bytes, and
-// those bytes carry a displacement measured from where the instruction
-// used to be. Unless the displacement is written as a relocation, the
-// recompiled program reads whatever now sits at the old distance.
+// `movhps` loads eight bytes into the high half of an xmm register. Here it is
+// rip-relative and written as raw bytes, so its displacement has to be emitted
+// as a relocation.
 fn high_half() asm(x86_64) i64 {
   movhps xmm0, qword [rip + table + 1]
   movups [rsp - 16], xmm0

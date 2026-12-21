@@ -5,7 +5,7 @@
 module c link "c" {
     extern fn open(i64 path, i32 flags) i32;
     extern fn __errno_location() i64;
-    extern fn strcmp(i64 a, i64 b) i32;
+    extern fn strcmp(i64 a, string b) i32;
 }
 fn open_or_raise(string path) i32 {
     i32 fd = c::open(path, 0);

@@ -1,6 +1,6 @@
-// An opaque extern struct through libc under the JIT: fopen hands back a
-// FILE* and nothing on this side ever needs to know what is behind it.
-// Prints PASS. -o has to refuse it, an extern having no address there.
+// An opaque extern struct through libc under the JIT: fopen returns a FILE*
+// that is only passed back to libc. Prints PASS. -o must reject it, since
+// externs have no address there.
 
 extern struct FILE;
 

@@ -1,10 +1,6 @@
 // EXIT: 72
-// a union with an i64 and an inline byte array shares the same bytes.
-// writing through one field and reading through the other reinterprets
-// those bytes, the way a C union does. the read goes through a
-// pointer taken over `@u.asBytes` so it exercises the composite
-// walker end to end: @ on a composite leaf (`@u.asBytes`), then a
-// byte-stride `p[i]` through the resulting pointer.
+// A union of an i64 and a byte array shares the same bytes. Reads go through a
+// pointer taken with `@u.asBytes`, indexed a byte at a time.
 struct U {
     i32 tag;
     union {

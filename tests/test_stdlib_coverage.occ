@@ -51,11 +51,7 @@ fn main() i64 {
     std::free(p);
 
     // ---- vec ---------------------------------------------------------
-    // vector_new is the constructor the module has: it allocates the
-    // Vector as well as its storage. `vector_construct`, which these
-    // tests called, is not defined anywhere in std -- so they have
-    // never got past the linter.
-    std::Vector<i64>* v = std::vector_new<i64>(8, 2);
+    std::Vector<i64>* v = std::vector_new<i64>();
     check("vec empty", i64(std::vector_empty<i64>(v)), 1, fails);
 
     for i64 i = 1 when i <= 5 do i += 1 {

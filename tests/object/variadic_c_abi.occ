@@ -1,6 +1,5 @@
-// A real variadic function wants C's convention, not Occult's: a double in
-// an xmm register with al saying how many, rather than a bitcast int64
-// slot. The float went to rdx and al was never set at all.
+// A variadic C function uses C's convention: doubles in xmm registers, with al
+// holding how many.
 
 extern fn printf(...) i32;
 extern fn snprintf(...) i32;

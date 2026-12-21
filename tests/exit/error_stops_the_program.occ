@@ -1,8 +1,8 @@
 // EXIT: 1
 // STDERR: error: negative input
 // STDERR: at check (tests/exit/error_stops_the_program.occ:9)
-// error("...") ends the program with status 1 and says what and where,
-// the way an uncaught std::runtime_error does. Nothing after it runs.
+// error("...") ends the program with status 1, printing the message and where
+// it was raised. Nothing after it runs.
 
 fn check(i64 x) i64 {
     if x < 0 {

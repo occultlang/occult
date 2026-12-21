@@ -30,8 +30,7 @@ fn main() i64 {
     try {
         inner();
     } catch Oops final {
-        // 7 (restored code) + 35 (restored extra, 7*(-6) negated for printability... actually -42)
-        // let's just confirm both fields survived the round trip
+        // check that both fields survived the re-raise
         if final.code != 7 {
             return 0;
         }

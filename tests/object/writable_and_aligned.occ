@@ -3,7 +3,7 @@
 // in a read-only section, and a constant read with `movdqa` cannot live at
 // an address that is not a multiple of sixteen.
 
-extern fn puts(i64 s) i32;
+extern fn puts(string s) i32;
 
 fn table() asm(x86_64) i64 {
     ret

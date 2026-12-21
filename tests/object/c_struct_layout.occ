@@ -52,7 +52,7 @@ struct Nested {
 
 global i64 failures = 0;
 
-fn want(i64 got, i64 expect, i64 what) i64 {
+fn want(i64 got, i64 expect, string what) i64 {
     if got != expect {
         printf("%s: Occult says %ld, C says %ld\n", what, got, expect);
         failures = failures + 1;
@@ -85,9 +85,8 @@ fn main() i64 {
     want(i64(@ne.inner) - i64(@ne), c_off_nested_inner(), "offsetof Nested.inner");
     want(i64(@ne.trailer) - i64(@ne), c_off_nested_trailer(), "offsetof Nested.trailer");
 
-    // The part a size table cannot fake: C writes the bytes at the
-    // offsets its own compiler chose, and Occult reads them back. If a
-    // single offset or width disagrees, one of these is wrong.
+    // C writes the bytes at the offsets it chose and Occult reads them back, so a
+    // wrong offset or width fails.
     c_fill_mixed(@m);
     want(i64(m.a), 0 - 7, "C wrote Mixed.a");
     want(m.b, 1234567890123, "C wrote Mixed.b");
@@ -101,15 +100,12 @@ fn main() i64 {
     m.d = 0 - 1;
     want(c_check_mixed(@m), 1, "C read back what Occult wrote");
 
-    // Floats: an f32 member is four bytes of float, not eight bytes of
-    // double. Both ends have to agree or the double beside it moves.
+    // Floats: an f32 member is four bytes; if it were eight, the double after it
+    // would move.
     Floats fl;
     c_fill_floats(@fl);
-    // Read as bits at the offsets C chose, rather than as floats:
-    // comparing an f32 against a literal is broken for reasons that
-    // predate this and have nothing to do with layout, and the bits
-    // are the stronger check anyway -- they fail if the member is at
-    // the wrong offset *or* the wrong width.
+    // Read as bits at C's offsets rather than as floats, which also catches a
+    // wrong offset or width.
     i64 fb = i64(@fl);
     want(i64(u32($(u32*(fb)))), 1069547520, "C wrote Floats.f (bits of 1.5f at +0)");
     want($(i64*(fb + 8)), 4612248968380809216, "C wrote Floats.d (bits of 2.25 at +8)");

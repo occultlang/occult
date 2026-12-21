@@ -2,7 +2,7 @@
 // to fill in, and the `+ n` has to survive the trip. In a blob the
 // compiler knows the distance; in an object file it does not.
 
-extern fn puts(i64 s) i32;
+extern fn puts(string s) i32;
 
 fn data() asm(x86_64) i64 {
     db 1, 2, 3, 4

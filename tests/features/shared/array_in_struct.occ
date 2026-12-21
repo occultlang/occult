@@ -16,7 +16,7 @@ fn main() i64 {
     i8* p = @b.bytes;
     p[0] = 1;
     p[7] = 9;
-    // tail must still read 7 — the array didn't overrun its 8 bytes.
+    // tail must still read 7: the array did not overrun its 8 bytes.
     if b.tail != 7 {
         return 0;
     }

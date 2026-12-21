@@ -3,7 +3,7 @@
 // those into an Occult error, so Windows programs use try/catch the
 // same way as Linux ones.
 module c link "msvcrt" {
-    extern fn strcmp(i64 a, i64 b) i32;
+    extern fn strcmp(i64 a, string b) i32;
 }
 module k32 link "kernel32" {
     extern fn CreateFileA(i64 name, i64 access, i64 share, i64 sa, i64 disp, i64 flags, i64 tmpl) i64;

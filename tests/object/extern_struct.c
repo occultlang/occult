@@ -1,5 +1,5 @@
-/* The C side of extern_struct.occ: one struct it transcribes and one it is
-   only ever handed a pointer to. */
+/* The C side of extern_struct.occ: one struct Occult declares in full and
+   one it only uses through a pointer. */
 #include <stdint.h>
 #include <stdlib.h>
 

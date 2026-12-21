@@ -1,11 +1,6 @@
 // EXIT: 42
-// `goto` into a `try` body -- the label can sit inside a protected
-// block. The release notes listed this as unsupported for a while
-// but it works as drafted: the body runs from the label to its end,
-// and the `finally` fires on the way out through the existing exit
-// dispatcher. No error means the dispatcher's fall-through path
-// matches the implicit end-of-block path, so there is no special
-// case to write for the goto itself.
+// `goto` to a label inside a `try` body: the body runs from the label, and the
+// `finally` runs on the way out.
 i64 ran_finally = 0;
 
 fn main() i64 {

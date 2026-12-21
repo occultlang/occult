@@ -1,4 +1,4 @@
-// Test while loops with float conditions (float store fix + BUG H6)
+// Test while loops with float conditions
 // Expected: return 0 (count should be 5)
 include "../std/stdio.occ"
 

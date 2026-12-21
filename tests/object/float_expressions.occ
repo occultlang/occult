@@ -1,6 +1,5 @@
-// Floating point in an expression where the only thing saying so is a
-// struct member, and a comparison of two floats used as a value.
-// `s.d * 4.0` used to type as integer; `i64(x == 1.5)` took the float path.
+// Floating point where only a struct member makes an expression a float, and
+// a float comparison used as a value (`i64(x == 1.5)`).
 
 extern fn printf(...) i32;
 
@@ -9,7 +8,7 @@ struct Outer { i8 tag; Floats inner; }
 
 global i64 failures = 0;
 
-fn want(i64 got, i64 expect, i64 what) i64 {
+fn want(i64 got, i64 expect, string what) i64 {
     if got != expect {
         printf("%s: got %ld, wanted %ld\n", what, got, expect);
         failures = failures + 1;
@@ -23,7 +22,7 @@ fn main() i64 {
     s.d = 2.25;
     s.n = 3;
 
-    // arithmetic, where the member is the only float in sight
+    // arithmetic where the member is the only float
     want(i64(s.d * 4.0), 9, "f64 member * literal");
     want(i64(s.f * 2.0), 3, "f32 member * literal");
     want(i64(s.d + 1.75), 4, "f64 member + literal");
@@ -34,7 +33,7 @@ fn main() i64 {
     f64 half = 0.5;
     want(i64(s.d * half), 1, "f64 member * f64 local");
 
-    // comparison as a value: a boolean, whatever it compares
+    // comparison used as a value
     want(i64(s.d == 2.25), 1, "f64 member == literal");
     want(i64(s.f == 1.5), 1, "f32 member == literal");
     want(i64(s.d != 2.25), 0, "f64 member != literal");
@@ -54,7 +53,7 @@ fn main() i64 {
     want(i64(o.inner.d * 0.5), 4, "nested f64 member");
     want(i64(o.inner.f == 0.5), 1, "nested f32 member compared");
 
-    // and in a condition, which goes down its own path
+    // and in a condition
     if s.d > 2.0 {
         want(1, 1, "f64 member in a condition");
     } else {

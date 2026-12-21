@@ -1,9 +1,6 @@
 // EXIT: 42
-// `@expr.field` on a composite chain -- take the leaf's address
-// without loading its value. The `@` emits an op_reference marker
-// which the composite walker pops before the final load would run,
-// leaving the computed leaf address on the stack for an assignment
-// into a pointer variable.
+// `@expr.field` on a composite chain takes the address of the leaf without
+// loading it.
 struct P {
     i32 x;
     i32 y;

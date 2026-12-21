@@ -1,7 +1,7 @@
-// A global's initialiser runs from .init_array, because an object file
-// has no entry stub of its own to call it from -- the C runtime does.
+// A global's initializer runs from .init_array, since an object file has no
+// entry stub of its own.
 
-extern fn puts(i64 s) i32;
+extern fn puts(string s) i32;
 
 global i64 counter = 41;
 global i64 seen = 0;

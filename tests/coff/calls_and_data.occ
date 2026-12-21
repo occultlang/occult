@@ -1,8 +1,7 @@
 // CALLS: helper chain
-// A COFF object linked into a PE. The names above have to be reached by a
-// call once linked, which is what checks the relocation arithmetic: COFF
-// keeps the addend in the field and measures REL32 from four bytes past
-// it, where ELF keeps the addend beside it and measures from the field.
+// A COFF object linked into a PE. Each name on the CALLS line must be the
+// target of a call after linking, which checks the REL32 relocations: COFF
+// stores the addend in the field, ELF stores it in the relocation entry.
 extern fn printf(...) i32;
 extern fn strlen(...) i64;
 

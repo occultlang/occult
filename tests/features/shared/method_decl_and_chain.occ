@@ -1,10 +1,6 @@
 // EXIT: 42
-// `fn Type::method(...)` -- a method declaration qualified by its
-// owning type, matching the "Type::method" key the call-site sugar
-// already builds for `obj.method()`. 0059 made the plain method call
-// work (`P got = source.incr();`); this closes the chain so a method
-// call result can be the base of further `.field` or `[i]` steps,
-// through the same hidden-slot path that `fn().field` uses.
+// `fn Type::method(...)` declarations, and a method call's result used as the
+// base of `.field` or `[i]`.
 struct P {
     i32 x;
     i32 y;

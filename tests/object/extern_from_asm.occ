@@ -5,7 +5,7 @@
 extern fn puts(i64 s) i32;
 extern fn exit(i64 code) i64;
 
-fn say(i64 s) asm(x86_64) i64 {
+fn say(string s) asm(x86_64) i64 {
     sub rsp, 8
     call puts
     add rsp, 8

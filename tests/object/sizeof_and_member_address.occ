@@ -1,6 +1,4 @@
-// `sizeof` on a variable, which only ever took a type name, and `@` on a
-// struct member, which returned the field's value rather than its address.
-// Both are routine in C interop.
+// `sizeof` on a variable, and `@` on a struct member giving the field's address.
 
 extern fn printf(...) i32;
 extern fn memset(...) i64;
@@ -12,7 +10,7 @@ struct Outer { i8 tag; Inner mid; i64 tail; }
 global i64 a_global = 0;
 global i64 failures = 0;
 
-fn want(i64 got, i64 expect, i64 what) i64 {
+fn want(i64 got, i64 expect, string what) i64 {
     if got != expect {
         printf("%s: got %ld, wanted %ld\n", what, got, expect);
         failures = failures + 1;
@@ -31,14 +29,14 @@ fn main() i64 {
     Outer o;
     array[7] i32 seven;
 
-    // a type name, which always worked
+    // a type name
     want(sizeof(i8), 1, "sizeof(i8)");
     want(sizeof(i32), 4, "sizeof(i32)");
     want(sizeof(f32), 4, "sizeof(f32)");
     want(sizeof(Inner), 8, "sizeof(Inner)");
     want(sizeof(Outer), 24, "sizeof(Outer)");
 
-    // a variable, which did not
+    // a variable
     want(sizeof(byte_var), 1, "sizeof(i8 variable)");
     want(sizeof(short_var), 2, "sizeof(i16 variable)");
     want(sizeof(word_var), 4, "sizeof(i32 variable)");
@@ -72,7 +70,7 @@ fn main() i64 {
     want(i64(o.mid.x), 99, "wrote through @o.mid.x");
     want(i64(o.mid.y), 3, "the neighbour survived");
 
-    // handing one to a C function, which is the point of the exercise
+    // passing one to a C function
     memset(@o.mid, 0, sizeof(Inner));
     want(i64(o.mid.x), 0, "memset cleared mid.x");
     want(i64(o.mid.y), 0, "memset cleared mid.y");

@@ -1,7 +1,6 @@
 // EXIT: 42
-// `p[i].field` -- a member access on a subscripted pointer, the C
-// idiom for walking an array of struct through a pointer. Writes and
-// reads both compose through generate_lvalue_addr.
+// `p[i].field`: member access on an element of an array of structs, through a
+// pointer, for reads and writes.
 struct P {
     i32 x;
     i32 y;

@@ -1,5 +1,5 @@
-// An object file is not a licence to leave any name unresolved: a
-// typo'd callee is still a compile error, only `extern fn` is not.
+// In an object file only `extern fn` names may be left unresolved; an
+// undeclared callee is still a compile error.
 fn main() asm(x86_64) i64 {
     sub rsp, 8
     call not_declared_anywhere

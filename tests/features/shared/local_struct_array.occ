@@ -1,13 +1,6 @@
 // EXIT: 60
-// Local `array[N] T` where T is a struct packs to T's natural size now
-// and bulk-copies on each `arr[i] = s` write. Pre-patch, a local struct
-// array compiled -- `array[3] P pts;` -- but the first `pts[i] = v`
-// crashed in codegen with "pop() on empty stack" because the write
-// path tried to store a struct through a scalar emit, and the element
-// type was being stashed as the literal word "structure" instead of the
-// struct's name. generate_array_decl now records the struct's own
-// name, and handle_array_store_element / handle_array_access_element
-// bulk-copy through copy_bytes when the element is a struct.
+// A local array of structs, `array[3] P pts;`, uses the struct's size per
+// element and copies the whole struct on `pts[i] = s`.
 struct P {
     i32 x;
     i32 y;

@@ -1,8 +1,7 @@
 // OCCULTC: -l liboccult_no_such_library.so.9
 // EXPECT-FAIL
-// -l names a library to pull into the process before the JIT runs. One
-// that is not there is an error up front, rather than the much later
-// confusion of the symbol it was meant to supply going missing.
+// A library given with -l that does not exist is an error before the program
+// runs.
 
 extern fn printf(i64 fmt, ...) i32;
 

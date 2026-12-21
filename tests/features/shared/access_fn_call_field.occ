@@ -1,8 +1,6 @@
 // EXIT: 7
-// `fn().field` -- a member access on a struct-returning function
-// call. The call is evaluated, its return value is spilled into a
-// hidden local slot in the caller's frame, and the slot's address
-// seeds generate_lvalue_addr like any other struct base.
+// `fn().field`: member access on a struct returned by a call. The result is
+// stored in a hidden local and accessed from there.
 struct P {
     i32 x;
     i32 y;

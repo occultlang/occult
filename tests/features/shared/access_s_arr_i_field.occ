@@ -1,8 +1,5 @@
 // EXIT: 44
-// `s.arr[i].field` -- member, then subscript, then member again. The
-// chain walker produces the leaf's address no matter how deep the
-// composition goes, since the invariant is that each step walks from
-// a known base address with a known element or field type.
+// `s.arr[i].field`: member, index, then member again.
 struct P {
     i32 x;
     i32 y;

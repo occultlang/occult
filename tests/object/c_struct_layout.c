@@ -1,6 +1,6 @@
 /* The same structs, declared in C. If Occult lays them out the way C
-   does, every offset and size below matches and the two languages can
-   share a pointer. Linked against c_struct_layout.occ, which holds main. */
+   does, every offset and size below matches. Linked against
+   c_struct_layout.occ, which holds main. */
 #include <stddef.h>
 #include <stdint.h>
 
@@ -9,8 +9,7 @@ struct Mixed { int8_t a; int64_t b; int16_t c; int8_t d; };
 struct Floats { float f; double d; int32_t i; };
 struct Nested { int8_t tag; struct Small inner; int8_t trailer; };
 
-/* Occult asks for these rather than hard-coding them, so a failure says
-   which number disagreed instead of just failing. */
+/* Sizes and offsets reported by C, so a failure names the value that differs. */
 long c_sizeof_small(void)   { return (long)sizeof(struct Small); }
 long c_sizeof_mixed(void)   { return (long)sizeof(struct Mixed); }
 long c_sizeof_floats(void)  { return (long)sizeof(struct Floats); }
@@ -25,8 +24,7 @@ long c_off_floats_i(void)   { return (long)offsetof(struct Floats, i); }
 long c_off_nested_inner(void)   { return (long)offsetof(struct Nested, inner); }
 long c_off_nested_trailer(void) { return (long)offsetof(struct Nested, trailer); }
 
-/* C fills a struct; Occult reads it back member by member. This is the
-   part a size table cannot fake: the bytes have to be where C put them. */
+/* C fills a struct; Occult reads it back member by member. */
 void c_fill_mixed(struct Mixed *m) {
     m->a = -7;
     m->b = 1234567890123;

@@ -1,10 +1,7 @@
 // EXIT: 0
-// Occult's own convention for returning a struct, not just the C boundary.
-// Sixteen bytes or less comes back in rax and rdx; larger, the caller passes
-// a hidden pointer in rdi and the callee writes through it and hands the same
-// pointer back. Returning the address of the callee's own frame was the old
-// shape, and it survived only because a caller copies before anything else
-// touches the stack.
+// Returning a struct by value between Occult functions. Structs of sixteen
+// bytes or less come back in rax and rdx; for larger ones the caller passes a
+// hidden pointer in rdi, the callee writes through it and returns it.
 struct Big   { i64 a; i64 b; i64 c; }
 struct Small { i64 a; i64 b; }
 
